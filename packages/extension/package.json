@@ -1,11 +1,11 @@
 {
   "name": "@soundclud/extension",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "license": "MIT",
   "dependencies": {
-    "@soundclud/protocol": "0.1.1"
+    "@soundclud/protocol": "0.1.2"
   },
   "exports": {
     ".": {

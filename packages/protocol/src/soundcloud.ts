@@ -9,6 +9,14 @@ export type AccountTier = (typeof ACCOUNT_TIERS)[number];
 export const PLAYABLE_PROTOCOLS = ['hls', 'encrypted-hls', 'progressive'] as const;
 export type PlayableProtocol = (typeof PLAYABLE_PROTOCOLS)[number];
 
+export const TELEMETRY_PROTOCOLS = [
+  'hls',
+  'encrypted-hls',
+  'progressive',
+  'heos-native-sc',
+] as const;
+export type TelemetryProtocol = (typeof TELEMETRY_PROTOCOLS)[number];
+
 export const DRM_PROTOCOLS = ['ctr-encrypted-hls', 'cbc-encrypted-hls'] as const;
 export type DrmProtocol = (typeof DRM_PROTOCOLS)[number];
 

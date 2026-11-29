@@ -624,6 +624,50 @@ export class ReceiverWsController {
         break;
       }
 
+      case 'drm_fallback_required': {
+        await updateEphemeralSessionState(this.storage.session, (prev) => {
+          const resetTelemetry =
+            prev.lastTelemetry !== null &&
+            prev.lastTelemetry.track?.trackId === event.trackId
+              ? {
+                  protocolVersion: prev.lastTelemetry.protocolVersion,
+                  serverSeq: prev.lastTelemetry.serverSeq,
+                  phase: 'idle' as const,
+                  ...(prev.lastTelemetry.activeOutputId !== undefined
+                    ? { activeOutputId: prev.lastTelemetry.activeOutputId }
+                    : {}),
+                  ...(prev.lastTelemetry.activeBackend !== undefined
+                    ? { activeBackend: prev.lastTelemetry.activeBackend }
+                    : {}),
+                  volumeMode: prev.lastTelemetry.volumeMode,
+                  fixedGainDb: prev.lastTelemetry.fixedGainDb,
+                  sampleRateHz: prev.lastTelemetry.sampleRateHz,
+                  bitDepth: prev.lastTelemetry.bitDepth,
+                  positionMs: 0,
+                  durationMs: 0,
+                  bufferedMs: 0,
+                  ...(prev.lastTelemetry.activeControllerId !== undefined
+                    ? { activeControllerId: prev.lastTelemetry.activeControllerId }
+                    : {}),
+                  timestampMs: Date.now(),
+                }
+              : prev.lastTelemetry;
+          return {
+            ...prev,
+            lastTelemetry: resetTelemetry,
+          };
+        });
+        await this.onForwardToMain({
+          type: 'drm_fallback_required',
+          trackId: event.trackId,
+          locatorId: event.locatorId,
+          reason: event.reason,
+          ...(event.commandSeq !== undefined ? { commandSeq: event.commandSeq } : {}),
+        });
+        await this.onStateChanged();
+        break;
+      }
+
       case 'refresh_locator_request': {
         await this.onForwardToMain({
           type: 'refresh_locator_request',

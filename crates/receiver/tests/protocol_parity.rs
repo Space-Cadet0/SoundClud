@@ -9,7 +9,7 @@ use soundclud_receiver::protocol::{
     PeerReceiverSummary, PlayableProtocol, PlaybackPhase, PlaybackTelemetry, ReceiverArch,
     ReceiverConfig, ReceiverPlatform, RefreshLocatorReason, SelectedTranscodingDescriptor,
     ServerWsEvent, SourceSampleRateHz, StandbyState, StatusResponse, StopReason,
-    StreamLocatorPayload, StreamQualityTier, TrackMetadata, UpdateConfigRequest,
+    StreamLocatorPayload, StreamQualityTier, TelemetryProtocol, TrackMetadata, UpdateConfigRequest,
     UpdateConfigResponse, VolumeControlMode, BIT_PERFECT_BIT_DEPTH, BIT_PERFECT_GAIN_DB,
     BIT_PERFECT_SAMPLE_RATE_HZ, DEFAULT_DISCOVERY_PORT, HEOS_CLI_DEFAULT_PORT,
     HEOS_SEEK_DEBOUNCE_MS, HEOS_UPNP_DEFAULT_PORT, PROTOCOL_VERSION, TOSLINK_SEEK_DEBOUNCE_MS,
@@ -284,7 +284,7 @@ fn roundtrips_all_ws_commands_and_events_matching_typescript_discriminators() {
     waking_tel.stream_info = Some(ActiveStreamTelemetry {
         preset: "aac_256k".to_string(),
         quality: StreamQualityTier::Hq,
-        protocol: PlayableProtocol::EncryptedHls,
+        protocol: TelemetryProtocol::EncryptedHls,
         bitrate_kbps: 256,
         account_tier: AccountTier::GoPlus,
         hls_refresh_count: 2,

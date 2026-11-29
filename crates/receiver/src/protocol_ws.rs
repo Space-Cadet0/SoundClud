@@ -1,5 +1,6 @@
 use crate::protocol::{
-    OutputDevice, PlaybackTelemetry, ReceiverConfig, StreamLocatorPayload, PROTOCOL_VERSION,
+    AccountTier, OutputDevice, PlaybackTelemetry, ReceiverConfig, StreamLocatorPayload,
+    TrackMetadata, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +231,15 @@ pub enum ClientWsCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         preferred_output_id: Option<String>,
     },
+    LoadDrmTrack {
+        command_seq: u64,
+        locator_id: String,
+        track: TrackMetadata,
+        account_tier: AccountTier,
+        start_position_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preferred_output_id: Option<String>,
+    },
     SetPaused {
         command_seq: u64,
         paused: bool,
@@ -302,6 +312,13 @@ pub enum ServerWsEvent {
     TrackEnded {
         track_id: String,
         locator_id: String,
+    },
+    DrmFallbackRequired {
+        track_id: String,
+        locator_id: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command_seq: Option<u64>,
     },
     RefreshLocatorRequest {
         request_id: String,

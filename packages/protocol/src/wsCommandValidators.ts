@@ -3,13 +3,17 @@
  */
 
 import { PROTOCOL_VERSION } from './constants.js';
-import { parseStreamLocatorPayloadObject } from './locatorValidators.js';
-import type { StreamLocatorPayload } from './soundcloud.js';
+import {
+  parseStreamLocatorPayloadObject,
+  parseTrackMetadataObject,
+} from './locatorValidators.js';
+import { ACCOUNT_TIERS, type StreamLocatorPayload } from './soundcloud.js';
 import {
   err,
   isPlainObject,
   ok,
   readBoolean,
+  readEnum,
   readLiteral,
   readNonEmptyString,
   readNonNegativeInt,
@@ -76,6 +80,46 @@ export function parseClientWsCommand(input: unknown): Result<ClientWsCommand> {
         type: 'load_track',
         commandSeq: commandSeq.value,
         locator: locator.value,
+        ...(preferredOutputId.value !== undefined
+          ? { preferredOutputId: preferredOutputId.value }
+          : {}),
+      });
+    }
+
+    case 'load_drm_track': {
+      const ctx = 'ClientWsCommand(load_drm_track)';
+      const commandSeq = readNonNegativeInt(obj, 'commandSeq', ctx);
+      if (!commandSeq.ok) return commandSeq;
+      const locatorId = readNonEmptyString(obj, 'locatorId', ctx);
+      if (!locatorId.ok) return locatorId;
+      const rawTrack = obj['track'];
+      if (!isPlainObject(rawTrack)) {
+        return err(`${ctx}.track: expected plain object`);
+      }
+      const track = parseTrackMetadataObject(rawTrack, `${ctx}.track`, true);
+      if (!track.ok) return track;
+      const accountTier = readEnum(obj, 'accountTier', ACCOUNT_TIERS, ctx);
+      if (!accountTier.ok) return accountTier;
+      const startPositionMs = readNonNegativeNumber(
+        obj,
+        'startPositionMs',
+        ctx,
+      );
+      if (!startPositionMs.ok) return startPositionMs;
+      const preferredOutputId = readOptionalNonEmptyString(
+        obj,
+        'preferredOutputId',
+        ctx,
+        true,
+      );
+      if (!preferredOutputId.ok) return preferredOutputId;
+      return ok({
+        type: 'load_drm_track',
+        commandSeq: commandSeq.value,
+        locatorId: locatorId.value,
+        track: track.value,
+        accountTier: accountTier.value,
+        startPositionMs: startPositionMs.value,
         ...(preferredOutputId.value !== undefined
           ? { preferredOutputId: preferredOutputId.value }
           : {}),

@@ -529,6 +529,197 @@ pub async fn set_heos_cli_mute(ip: IpAddr, cli_port: u16, pid: i64, muted: bool)
     wait_cli_command_success(read_half, Duration::from_millis(350)).await
 }
 
+#[derive(Deserialize)]
+struct CliMusicSourceItem {
+    name: Option<String>,
+    sid: Option<u32>,
+    available: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CliMusicSourcesEnvelope {
+    heos: Option<CliMeta>,
+    payload: Option<Vec<CliMusicSourceItem>>,
+}
+
+/// Dynamically discovers the HEOS `sid` for the built-in `"SoundCloud"` music service
+/// via `heos://browse/get_music_sources` and verifies `"available": "true"` (user signed in
+/// via the HEOS mobile app). Never deserializes or logs `service_username` (Law 2 Zero-PII).
+pub async fn resolve_heos_soundcloud_source_sid(
+    ip: IpAddr,
+    cli_port: u16,
+    max_wait: Duration,
+) -> Result<u32, String> {
+    if cli_port == 0 {
+        return Err("HEOS CLI port is disabled on this output".to_string());
+    }
+    let addr = SocketAddr::new(ip, cli_port);
+    let connect_budget = (max_wait / 2).max(Duration::from_millis(250)).min(max_wait);
+    let stream = tokio::time::timeout(connect_budget, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Timed out connecting to HEOS CLI for SoundCloud source check".to_string())?
+        .map_err(|e| format!("Failed connecting to HEOS CLI: {e}"))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    write_half
+        .write_all(b"heos://browse/get_music_sources\r\n")
+        .await
+        .map_err(|e| format!("Failed writing get_music_sources to HEOS CLI: {e}"))?;
+
+    let mut lines = BufReader::new(read_half).lines();
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("Timed out awaiting HEOS get_music_sources response".to_string());
+        }
+        let line_opt = tokio::time::timeout(deadline - now, lines.next_line())
+            .await
+            .map_err(|_| "Timed out awaiting HEOS get_music_sources line".to_string())?
+            .map_err(|e| format!("HEOS CLI read error: {e}"))?;
+        let Some(line) = line_opt else {
+            return Err("HEOS CLI closed socket before returning music sources".to_string());
+        };
+        let Ok(parsed) = serde_json::from_str::<CliMusicSourcesEnvelope>(&line) else {
+            continue;
+        };
+        let under_process = parsed
+            .heos
+            .as_ref()
+            .and_then(|h| h.message.as_deref())
+            .is_some_and(|m| m.to_ascii_lowercase().contains("command under process"));
+        if under_process && parsed.payload.is_none() {
+            continue;
+        }
+        if let Some(meta) = &parsed.heos {
+            if meta
+                .result
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("fail"))
+            {
+                return Err("HEOS firmware rejected browse/get_music_sources".to_string());
+            }
+        }
+        let Some(payload) = parsed.payload else {
+            continue;
+        };
+        let Some(sc_item) = payload.iter().find(|item| {
+            item.name
+                .as_deref()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("soundcloud"))
+        }) else {
+            return Err("SoundCloud music source is not listed on this HEOS device".to_string());
+        };
+        let is_available = sc_item
+            .available
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case("true"));
+        if !is_available {
+            return Err(
+                "SoundCloud is not signed in on this HEOS amplifier (link SoundCloud in the HEOS mobile app)"
+                    .to_string(),
+            );
+        }
+        return sc_item
+            .sid
+            .ok_or_else(|| "HEOS SoundCloud source entry omitted sid".to_string());
+    }
+}
+
+/// Launches a SoundCloud track directly on the HEOS amplifier's built-in SoundCloud engine
+/// (`heos://browse/add_to_queue?pid=<pid>&sid=<sid>&mid=soundcloud:tracks:<track_id>&aid=1`).
+pub async fn play_heos_native_soundcloud_track(
+    ip: IpAddr,
+    cli_port: u16,
+    pid: i64,
+    sid: u32,
+    track_id: &str,
+    max_wait: Duration,
+) -> Result<(), String> {
+    if cli_port == 0 {
+        return Err("HEOS CLI port is disabled on this output".to_string());
+    }
+    let trimmed = track_id.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Invalid SoundCloud trackId for HEOS native handoff".to_string());
+    }
+
+    let addr = SocketAddr::new(ip, cli_port);
+    let connect_budget = (max_wait / 2).max(Duration::from_millis(250)).min(max_wait);
+    let stream = tokio::time::timeout(connect_budget, TcpStream::connect(addr))
+        .await
+        .map_err(|_| "Timed out connecting to HEOS CLI for native track handoff".to_string())?
+        .map_err(|e| format!("Failed connecting to HEOS CLI: {e}"))?;
+
+    let (read_half, mut write_half) = stream.into_split();
+    let cmd = format!(
+        "heos://browse/add_to_queue?pid={pid}&sid={sid}&mid=soundcloud:tracks:{trimmed}&aid=1\r\n"
+    );
+    write_half
+        .write_all(cmd.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing browse/add_to_queue to HEOS CLI: {e}"))?;
+
+    let mut lines = BufReader::new(read_half).lines();
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("Timed out awaiting HEOS browse/add_to_queue completion".to_string());
+        }
+        let line_opt = tokio::time::timeout(deadline - now, lines.next_line())
+            .await
+            .map_err(|_| "Timed out awaiting HEOS browse/add_to_queue response".to_string())?
+            .map_err(|e| format!("HEOS CLI read error: {e}"))?;
+        let Some(line) = line_opt else {
+            return Err("HEOS CLI closed socket before confirming browse/add_to_queue".to_string());
+        };
+        let Ok(parsed) = serde_json::from_str::<CliPlayersEnvelope>(&line) else {
+            continue;
+        };
+        let Some(meta) = parsed.heos else {
+            continue;
+        };
+        let msg = meta.message.unwrap_or_default();
+        if msg.to_ascii_lowercase().contains("command under process") {
+            continue;
+        }
+        let ok_res = meta
+            .result
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("success"));
+        if ok_res && !msg.contains("eid=") {
+            return Ok(());
+        }
+        return Err(format!("HEOS SoundCloud rejected track '{trimmed}': {msg}"));
+    }
+}
+
+/// Sets native HEOS player play/pause state (`heos://player/set_play_state?pid=<pid>&state=play|pause`)
+/// strictly as a transport fallback for native HEOS cloud (`sid`) sessions.
+pub async fn set_heos_cli_play_state(ip: IpAddr, cli_port: u16, pid: i64, paused: bool) -> bool {
+    if cli_port == 0 {
+        return false;
+    }
+    let state_str = if paused { "pause" } else { "play" };
+    let addr = SocketAddr::new(ip, cli_port);
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await
+    else {
+        return false;
+    };
+    let (read_half, mut write_half) = stream.into_split();
+    let cmd = format!("heos://player/set_play_state?pid={pid}&state={state_str}\r\n");
+    if write_half.write_all(cmd.as_bytes()).await.is_err() {
+        return false;
+    }
+    wait_cli_command_success(read_half, Duration::from_millis(500)).await
+}
+
 /// Subscribes to HEOS CLI change events (`system/register_for_change_events?enable=on`)
 /// and streams volume changes through a callback channel with automatic reconnection.
 pub async fn register_heos_cli_change_events(

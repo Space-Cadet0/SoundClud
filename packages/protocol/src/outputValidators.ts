@@ -24,6 +24,7 @@ import {
   readLiteral,
   readNonEmptyString,
   readNonNegativeNumber,
+  readOptionalBoolean,
   readOptionalEnum,
   readOptionalString,
   unwrapJsonObject,
@@ -33,6 +34,7 @@ import {
 export function parseOutputCapabilitiesObject(
   obj: Record<string, unknown>,
   context: string,
+  allowNull = true,
 ): Result<OutputCapabilities> {
   const bitPerfect = readLiteral(obj, 'bitPerfect', true, context);
   if (!bitPerfect.ok) return bitPerfect;
@@ -58,6 +60,20 @@ export function parseOutputCapabilitiesObject(
   if (!displaysMeta.ok) return displaysMeta;
   const seekDebounceMs = readNonNegativeNumber(obj, 'seekDebounceMs', context);
   if (!seekDebounceMs.ok) return seekDebounceMs;
+  const supportsHardwareVolume = readOptionalBoolean(
+    obj,
+    'supportsHardwareVolume',
+    context,
+    allowNull,
+  );
+  if (!supportsHardwareVolume.ok) return supportsHardwareVolume;
+  const supportsNativeDrmHandoff = readOptionalBoolean(
+    obj,
+    'supportsNativeDrmHandoff',
+    context,
+    allowNull,
+  );
+  if (!supportsNativeDrmHandoff.ok) return supportsNativeDrmHandoff;
 
   return ok({
     bitPerfect: bitPerfect.value,
@@ -67,6 +83,12 @@ export function parseOutputCapabilitiesObject(
     autoWakeFromStandby: autoWake.value,
     displaysTrackMetadataOnDevice: displaysMeta.value,
     seekDebounceMs: seekDebounceMs.value,
+    ...(supportsHardwareVolume.value !== undefined
+      ? { supportsHardwareVolume: supportsHardwareVolume.value }
+      : {}),
+    ...(supportsNativeDrmHandoff.value !== undefined
+      ? { supportsNativeDrmHandoff: supportsNativeDrmHandoff.value }
+      : {}),
   });
 }
 
@@ -105,6 +127,7 @@ export function parseOutputDeviceObject(
   const capabilities = parseOutputCapabilitiesObject(
     rawCaps,
     `${context}.capabilities`,
+    allowNull,
   );
   if (!capabilities.ok) return capabilities;
 

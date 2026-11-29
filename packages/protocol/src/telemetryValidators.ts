@@ -14,8 +14,8 @@ import { OUTPUT_DEVICE_KINDS, VOLUME_CONTROL_MODES } from './outputs.js';
 import type { PeerReceiverSummary } from './rest.js';
 import {
   ACCOUNT_TIERS,
-  PLAYABLE_PROTOCOLS,
   STREAM_QUALITY_TIERS,
+  TELEMETRY_PROTOCOLS,
   type TrackMetadata,
 } from './soundcloud.js';
 import {
@@ -51,7 +51,7 @@ export function parseActiveStreamTelemetryObject(
   if (!preset.ok) return preset;
   const quality = readEnum(obj, 'quality', STREAM_QUALITY_TIERS, context);
   if (!quality.ok) return quality;
-  const protocol = readEnum(obj, 'protocol', PLAYABLE_PROTOCOLS, context);
+  const protocol = readEnum(obj, 'protocol', TELEMETRY_PROTOCOLS, context);
   if (!protocol.ok) return protocol;
   const bitrateKbps = readPositiveNumber(obj, 'bitrateKbps', context);
   if (!bitrateKbps.ok) return bitrateKbps;

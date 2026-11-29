@@ -110,6 +110,18 @@ export function formatUiStatus(snapshot: ExtensionUiSnapshot): FormattedUiStatus
   }
 
   const stream = snapshot.telemetry?.streamInfo;
+  if (stream?.protocol === 'heos-native-sc') {
+    const outputName = snapshot.activeOutput?.name ?? 'HEOS Amplifier';
+    return {
+      pillLabel: `${outputName} • HEOS Cloud (DRM)`,
+      signalHeadline: `${outputName} • Native HEOS SoundCloud`,
+      signalDetail:
+        'Widevine DRM track playing directly on HEOS amplifier (44.1 kHz) • Auto-returns to 0 dB Go+ HQ next track',
+      tone: 'active',
+      badgeText: 'HEOS',
+    };
+  }
+
   const codecTag = stream
     ? stream.quality === 'hq'
       ? `Go+ ${String(stream.bitrateKbps)}k`

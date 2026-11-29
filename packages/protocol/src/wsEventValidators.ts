@@ -164,6 +164,32 @@ export function parseServerWsEvent(input: unknown): Result<ServerWsEvent> {
       });
     }
 
+    case 'drm_fallback_required': {
+      const ctx = 'ServerWsEvent(drm_fallback_required)';
+      const trackId = readNonEmptyString(obj, 'trackId', ctx);
+      if (!trackId.ok) return trackId;
+      const locatorId = readNonEmptyString(obj, 'locatorId', ctx);
+      if (!locatorId.ok) return locatorId;
+      const reason = readString(obj, 'reason', ctx);
+      if (!reason.ok) return reason;
+      const commandSeq = readOptionalNonNegativeInt(
+        obj,
+        'commandSeq',
+        ctx,
+        true,
+      );
+      if (!commandSeq.ok) return commandSeq;
+      return ok({
+        type: 'drm_fallback_required',
+        trackId: trackId.value,
+        locatorId: locatorId.value,
+        reason: reason.value,
+        ...(commandSeq.value !== undefined
+          ? { commandSeq: commandSeq.value }
+          : {}),
+      });
+    }
+
     case 'refresh_locator_request': {
       const ctx = 'ServerWsEvent(refresh_locator_request)';
       const requestId = readNonEmptyString(obj, 'requestId', ctx);

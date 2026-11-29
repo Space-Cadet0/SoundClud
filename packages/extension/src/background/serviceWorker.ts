@@ -394,6 +394,71 @@ export class ExtensionBackgroundCoordinator {
         break;
       }
 
+      case 'request_load_drm_track': {
+        await updateEphemeralSessionState(this.storage.session, (prev) => {
+          const prevTelemetry = prev.lastTelemetry;
+          const optimisticTelemetry: PlaybackTelemetry | null =
+            prevTelemetry !== null
+              ? {
+                  protocolVersion: prevTelemetry.protocolVersion,
+                  serverSeq: prevTelemetry.serverSeq,
+                  phase: 'loading',
+                  ...(prevTelemetry.activeOutputId !== undefined
+                    ? { activeOutputId: prevTelemetry.activeOutputId }
+                    : {}),
+                  ...(prevTelemetry.activeBackend !== undefined
+                    ? { activeBackend: prevTelemetry.activeBackend }
+                    : {}),
+                  volumeMode: prevTelemetry.volumeMode,
+                  fixedGainDb: prevTelemetry.fixedGainDb,
+                  sampleRateHz: prevTelemetry.sampleRateHz,
+                  bitDepth: prevTelemetry.bitDepth,
+                  positionMs: msg.startPositionMs,
+                  durationMs: msg.track.durationMs,
+                  bufferedMs: msg.startPositionMs,
+                  track: msg.track,
+                  streamInfo: {
+                    preset: 'heos_native_sc',
+                    quality: 'sq',
+                    protocol: 'heos-native-sc',
+                    bitrateKbps: 128,
+                    accountTier: msg.accountTier,
+                    hlsRefreshCount: 0,
+                  },
+                  ...(prevTelemetry.activeControllerId !== undefined
+                    ? { activeControllerId: prevTelemetry.activeControllerId }
+                    : {}),
+                  timestampMs: Date.now(),
+                }
+              : null;
+
+          return {
+            ...prev,
+            drmFallback: null,
+            activeTabId: senderTabId ?? prev.activeTabId,
+            lastTelemetry: optimisticTelemetry,
+            nextCommandSeq: Math.max(prev.nextCommandSeq, msg.commandSeq),
+            connectionState:
+              prev.connectionState === 'session_claimed'
+                ? 'connecting'
+                : prev.connectionState,
+          };
+        });
+        const local = await readDurableLocalConfig(this.storage.local);
+        await this.wsController.sendCommand({
+          type: 'load_drm_track',
+          commandSeq: msg.commandSeq,
+          locatorId: msg.locatorId,
+          track: msg.track,
+          accountTier: msg.accountTier,
+          startPositionMs: msg.startPositionMs,
+          ...(local.activeOutputId !== null
+            ? { preferredOutputId: local.activeOutputId }
+            : {}),
+        });
+        break;
+      }
+
       case 'request_set_paused': {
         await this.wsController.sendCommand({
           type: 'set_paused',

@@ -80,6 +80,8 @@ pub struct OutputCapabilities {
     pub seek_debounce_ms: u32,
     #[serde(rename = "supportsHardwareVolume", default)]
     pub supports_hardware_volume: bool,
+    #[serde(rename = "supportsNativeDrmHandoff", default)]
+    pub supports_native_drm_handoff: bool,
 }
 
 impl OutputCapabilities {
@@ -94,6 +96,7 @@ impl OutputCapabilities {
             displays_track_metadata_on_device: false,
             seek_debounce_ms: get_default_seek_debounce_ms(kind),
             supports_hardware_volume: false,
+            supports_native_drm_handoff: false,
         }
     }
 
@@ -108,6 +111,7 @@ impl OutputCapabilities {
             displays_track_metadata_on_device: true,
             seek_debounce_ms: HEOS_SEEK_DEBOUNCE_MS,
             supports_hardware_volume: true,
+            supports_native_drm_handoff: false,
         }
     }
 }
@@ -144,6 +148,28 @@ pub enum PlayableProtocol {
     EncryptedHls,
     #[serde(rename = "progressive")]
     Progressive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TelemetryProtocol {
+    #[serde(rename = "hls")]
+    Hls,
+    #[serde(rename = "encrypted-hls")]
+    EncryptedHls,
+    #[serde(rename = "progressive")]
+    Progressive,
+    #[serde(rename = "heos-native-sc")]
+    HeosNativeSc,
+}
+
+impl From<PlayableProtocol> for TelemetryProtocol {
+    fn from(value: PlayableProtocol) -> Self {
+        match value {
+            PlayableProtocol::Hls => Self::Hls,
+            PlayableProtocol::EncryptedHls => Self::EncryptedHls,
+            PlayableProtocol::Progressive => Self::Progressive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -296,7 +322,7 @@ pub enum PlaybackPhase {
 pub struct ActiveStreamTelemetry {
     pub preset: String,
     pub quality: StreamQualityTier,
-    pub protocol: PlayableProtocol,
+    pub protocol: TelemetryProtocol,
     pub bitrate_kbps: u32,
     pub account_tier: AccountTier,
     pub hls_refresh_count: u64,

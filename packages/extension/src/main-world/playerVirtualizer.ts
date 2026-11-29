@@ -132,6 +132,8 @@ export class MaestroVirtualizerController {
 
   private handoffEnabled = false;
   private mode: VirtualizerMode = 'disabled';
+  private activeOutputSupportsNativeDrm = false;
+  private readonly rejectedNativeDrmTrackIds = new Set<string>();
   private commandSeqCounter = 0;
   private latestTransportCommandSeq = 0;
 
@@ -218,7 +220,21 @@ export class MaestroVirtualizerController {
         }
 
         if (selection.kind === 'drm_local_fallback') {
-          this.enterDrmLocalFallback(track);
+          if (!this.canAttemptNativeDrmHandoff(track.trackId)) {
+            this.enterDrmLocalFallback(track);
+          } else if (this.mode === 'drm_local_fallback') {
+            const isLocalDrmActivelyPlaying =
+              this.primaryMediaElement !== null &&
+              this.nativeBridge !== undefined &&
+              !this.nativeBridge.getNativePaused(this.primaryMediaElement);
+            if (!isLocalDrmActivelyPlaying || this.mediaElementAwaitingFreshTrack) {
+              this.mode = 'remote';
+              if (this.primaryMediaElement !== null) {
+                this.nativeBridge?.pauseElement(this.primaryMediaElement);
+              }
+              this.sendToIsolated({ type: 'drm_local_fallback_cleared' });
+            }
+          }
         } else if (
           selection.kind === 'playable' &&
           this.mode === 'drm_local_fallback'
@@ -247,6 +263,21 @@ export class MaestroVirtualizerController {
     return this.handoffEnabled;
   }
 
+  public setNativeDrmHandoffSupported(supported: boolean): void {
+    this.activeOutputSupportsNativeDrm = supported;
+  }
+
+  public isNativeDrmHandoffSupported(): boolean {
+    return this.activeOutputSupportsNativeDrm;
+  }
+
+  private canAttemptNativeDrmHandoff(trackId: string): boolean {
+    return (
+      this.activeOutputSupportsNativeDrm &&
+      !this.rejectedNativeDrmTrackIds.has(trackId)
+    );
+  }
+
   public getSeekDebounceMs(): number {
     return this.seekDebouncer.getDebounceMs();
   }
@@ -268,6 +299,8 @@ export class MaestroVirtualizerController {
   public handleIsolatedMessage(message: IsolatedToMainMessage): void {
     switch (message.type) {
       case 'sync_runtime_state': {
+        this.activeOutputSupportsNativeDrm =
+          message.activeOutput?.capabilities.supportsNativeDrmHandoff === true;
         this.seekDebouncer.setDebounceMs(message.seekDebounceMs);
         this.setHandoffEnabled(message.handoffEnabled);
         if (message.telemetry !== undefined) {
@@ -283,6 +316,10 @@ export class MaestroVirtualizerController {
       }
       case 'track_ended': {
         this.handleTrackEnded(message.trackId, message.locatorId);
+        break;
+      }
+      case 'drm_fallback_required': {
+        this.handleDrmFallbackRequired(message.trackId, message.locatorId);
         break;
       }
       case 'refresh_locator_request': {
@@ -449,6 +486,44 @@ export class MaestroVirtualizerController {
     );
 
     if (resolution.kind === 'drm_local_fallback') {
+      if (this.canAttemptNativeDrmHandoff(resolution.track.trackId)) {
+        const wasDrmFallback = this.mode === 'drm_local_fallback';
+        this.mode = 'remote';
+        if (wasDrmFallback) {
+          this.sendToIsolated({ type: 'drm_local_fallback_cleared' });
+        }
+        this.nativeBridge?.pauseElement(element);
+        this.virtualPaused = false;
+        this.virtualEnded = false;
+        this.mediaElementAwaitingFreshTrack = false;
+
+        const drmPayload = this.catalog.buildDrmHandoffDescriptor(
+          resolution.track,
+          this.sessionObserver.getSnapshot(),
+          startPositionMs,
+        );
+        if (isSameLoadedTrack) {
+          this.primePlayheadAnchor(
+            startPositionMs,
+            this.receiverPhase === 'playing' ? 'playing' : 'loading',
+            this.receiverPhase === 'playing',
+          );
+          this.emitTransportCommand({
+            type: 'request_set_paused',
+            commandSeq: this.allocateCommandSeq(),
+            paused: false,
+          });
+        } else {
+          this.activateNativeDrmRemoteTrack(drmPayload, effectiveSrc);
+        }
+
+        this.syncTimeupdateLoop();
+        this.keepalive?.updateMetadata(drmPayload.track);
+        void this.keepalive?.setActive(true);
+        dispatchMediaEvent(element, 'play');
+        dispatchMediaEvent(element, 'playing');
+        return { handledRemotely: true };
+      }
       this.enterDrmLocalFallback(resolution.track);
       return { handledRemotely: false };
     }
@@ -943,6 +1018,35 @@ export class MaestroVirtualizerController {
     });
   }
 
+  private activateNativeDrmRemoteTrack(
+    drm: ReturnType<SoundCloudTrackCatalog['buildDrmHandoffDescriptor']>,
+    mediaSrc?: string,
+  ): void {
+    this.seekDebouncer.reset();
+    this.activeRemoteTrackId = drm.track.trackId;
+    this.activeRemoteTrackPermalink =
+      normalizeSoundCloudPermalinkPath(drm.track.permalinkUrl) ?? null;
+    this.activeRemoteBlobUrl =
+      mediaSrc !== undefined && mediaSrc.startsWith('blob:') ? mediaSrc : null;
+    this.activeLocatorId = drm.locatorId;
+    this.activeTrackStreamObservationSeq = this.catalog.getStreamObservationSeq();
+    this.telemetryPositionMs = drm.startPositionMs;
+    this.telemetryDurationMs = drm.track.durationMs;
+    this.telemetryBufferedMs = Math.max(
+      drm.track.durationMs,
+      drm.startPositionMs + VIRTUALIZER_TIMING.HEALTHY_FORWARD_BUFFER_SECONDS * 1000,
+    );
+    this.primePlayheadAnchor(drm.startPositionMs, 'loading', false);
+    this.emitTransportCommand({
+      type: 'request_load_drm_track',
+      commandSeq: this.allocateCommandSeq(),
+      locatorId: drm.locatorId,
+      track: drm.track,
+      accountTier: drm.accountTier,
+      startPositionMs: drm.startPositionMs,
+    });
+  }
+
   private commitPendingStreamTrack(track: CatalogTrackEntry): void {
     const startPositionMs = this.pendingSeekPositionMs ?? 0;
     this.clearPendingStreamState();
@@ -954,6 +1058,27 @@ export class MaestroVirtualizerController {
     );
 
     if (resolution.kind === 'drm_local_fallback') {
+      if (this.canAttemptNativeDrmHandoff(resolution.track.trackId)) {
+        this.mode = 'remote';
+        this.virtualPaused = false;
+        this.virtualEnded = false;
+        this.mediaElementAwaitingFreshTrack = false;
+        const effectiveSrc =
+          this.latestMediaElementSrc.length > 0 ? this.latestMediaElementSrc : undefined;
+        const drmPayload = this.catalog.buildDrmHandoffDescriptor(
+          resolution.track,
+          this.sessionObserver.getSnapshot(),
+          startPositionMs,
+        );
+        this.activateNativeDrmRemoteTrack(drmPayload, effectiveSrc);
+        this.syncTimeupdateLoop();
+        this.keepalive?.updateMetadata(drmPayload.track);
+        void this.keepalive?.setActive(true);
+        dispatchMediaEvent(this.primaryMediaElement, 'durationchange');
+        dispatchMediaEvent(this.primaryMediaElement, 'timeupdate');
+        dispatchMediaEvent(this.primaryMediaElement, 'playing');
+        return;
+      }
       this.enterDrmLocalFallback(resolution.track);
       if (this.primaryMediaElement !== null) {
         this.nativeBridge?.playElement?.(this.primaryMediaElement);
@@ -980,7 +1105,48 @@ export class MaestroVirtualizerController {
     dispatchMediaEvent(this.primaryMediaElement, 'playing');
   }
 
-  private enterDrmLocalFallback(track: CatalogTrackEntry): void {
+  public handleDrmFallbackRequired(trackId: string, locatorId: string): void {
+    if (
+      this.activeRemoteTrackId !== null &&
+      this.activeRemoteTrackId !== trackId &&
+      this.activeLocatorId !== locatorId
+    ) {
+      return;
+    }
+    if (this.rejectedNativeDrmTrackIds.size >= 32) {
+      const oldest = this.rejectedNativeDrmTrackIds.values().next().value;
+      if (typeof oldest === 'string') {
+        this.rejectedNativeDrmTrackIds.delete(oldest);
+      }
+    }
+    this.rejectedNativeDrmTrackIds.add(trackId);
+    const track = this.catalog.findTrackById(trackId);
+    if (track !== undefined) {
+      this.enterDrmLocalFallback(track, true);
+    } else {
+      this.mode = 'drm_local_fallback';
+      this.activeRemoteTrackId = null;
+      this.activeRemoteTrackPermalink = null;
+      this.activeRemoteBlobUrl = null;
+      this.activeLocatorId = null;
+      this.stopTimeupdateLoop();
+      this.keepalive?.stopAll();
+      this.sendToIsolated({
+        type: 'drm_local_fallback_active',
+        trackId,
+        title: 'SoundCloud Track',
+        artist: 'SoundCloud',
+      });
+    }
+    if (this.primaryMediaElement !== null) {
+      this.nativeBridge?.playElement?.(this.primaryMediaElement);
+    }
+  }
+
+  private enterDrmLocalFallback(
+    track: CatalogTrackEntry,
+    suppressStopCommand = false,
+  ): void {
     const hadRemoteSession = this.activeRemoteTrackId !== null;
     this.mode = 'drm_local_fallback';
     this.activeRemoteTrackId = null;
@@ -995,7 +1161,7 @@ export class MaestroVirtualizerController {
     this.stopTimeupdateLoop();
     this.keepalive?.stopAll();
 
-    if (hadRemoteSession) {
+    if (hadRemoteSession && !suppressStopCommand) {
       this.emitTransportCommand({
         type: 'request_stop',
         commandSeq: this.allocateCommandSeq(),

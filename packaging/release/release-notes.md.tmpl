@@ -34,6 +34,9 @@ Browse, queue, scrub waveforms across multi-hour DJ mixes, and press your keyboa
 
 ## What's New & Highlights in `{{RELEASE_TAG}}`
 
+- **Automatic Native HEOS Playback for Widevine DRM Tracks (`HEOS Cloud (DRM)`)**:
+  - Major-label SoundCloud Go+ tracks locked to Google Widevine CENC DRM now **play directly on your Denon or Marantz HEOS amplifier** automatically! Once SoundCloud is linked one time in the HEOS mobile app, SoundClud dynamically discovers the amplifier's built-in SoundCloud engine (`browse/get_music_sources`) and launches the exact `soundcloud:tracks:<trackId>` item (`browse/add_to_queue`) with **full-length Go+ playback, live waveform scrubbing (`AVTransport#Seek`), play/pause, hardware media keys, OLED title/artist/time, and instant automatic return to `0 dB` `256 kbps` Go+ HQ FLAC on the very next non-DRM track**.
+  - Users on Optical TOSLINK DACs or HEOS amplifiers without SoundCloud linked continue to fall back seamlessly to local Chrome playback (`Widevine DRM • Local`) with zero setup friction or stored credentials.
 - **Bidirectional Remote HEOS Hardware Master Volume & Mute (`0 dB` Digital Integrity Preserved)**:
   - Control your Denon or Marantz HEOS amplifier's physical analog preamplifier attenuator (`0–100%` slider, `−`/`+` 2% steps, and mute toggle) directly from **both** the SoundClud Extension Popup and the SoundCloud bottom player-bar Cast Pill, with instant live push sync whenever you turn the physical amplifier knob or use your IR remote—while keeping digital PCM audio locked at `0 dBFS` unity gain.
 - **Marantz / Denon Front OLED & Elapsed-Time Progress Fix**:
@@ -44,7 +47,7 @@ Browse, queue, scrub waveforms across multi-hour DJ mixes, and press your keyboa
 - **Single-Decode `24-bit / 44.1 kHz` `0 dB` PCM Transport (Direct HEOS & Optical TOSLINK)**:
   - **Direct Denon & Marantz HEOS Network Streaming**: Decodes SoundCloud's stream once to `24-bit / 44.1 kHz` `0 dB` PCM and wraps raw samples verbatim inside uncompressed RFC 9639 `SUBFRAME_VERBATIM` FLAC (`CRC-8`/`CRC-16` verified, zero lossy re-compression, zero `48 kHz` OS mixer resampling) with `STREAMINFO`, `SEEKTABLE`, and `VORBIS_COMMENT` tags for live **Track Title**, **Artist**, and **Elapsed / Total Time** on the amplifier's OLED.
   - **Bit-Perfect Optical TOSLINK Mode (`44.1 kHz` S/PDIF)**: Locks macOS CoreAudio physical sample rate to `44,100 Hz` at `0 dB` unity gain with continuous silent S/PDIF optical clock lock (`anullsrc`) to eliminate DAC relock clicks between tracks.
-- **Multi-Hour DJ Mix Resilience & Graceful Widevine Fallback**: Transparently refreshes expiring SoundCloud HLS CDN signatures mid-mix (`HTTP 403` recovery), supports instant `HTTP 206` byte-range waveform seeking across 1–4+ hour sets, and plays single Widevine-DRM tracks locally while automatically resuming Hi-Fi handoff on the next track.
+- **Multi-Hour DJ Mix Resilience & Instant Waveform Scrubbing**: Transparently refreshes expiring SoundCloud HLS CDN signatures mid-mix (`HTTP 403` recovery) and supports instant `HTTP 206` byte-range waveform seeking across 1–4+ hour sets.
 
 ---
 

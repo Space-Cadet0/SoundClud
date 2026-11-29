@@ -155,6 +155,7 @@ pub async fn handle_ws_socket(socket: WebSocket, coord: Arc<ReceiverCoordinator>
 const fn command_seq_of(cmd: &ClientWsCommand) -> Option<u64> {
     match cmd {
         ClientWsCommand::LoadTrack { command_seq, .. }
+        | ClientWsCommand::LoadDrmTrack { command_seq, .. }
         | ClientWsCommand::SetPaused { command_seq, .. }
         | ClientWsCommand::Seek { command_seq, .. }
         | ClientWsCommand::PreloadNext { command_seq, .. }
@@ -187,6 +188,35 @@ async fn dispatch_authenticated_command(
                 let _ = out_tx.send(ServerWsEvent::Error {
                     code: "load_failed".to_string(),
                     message: msg,
+                    command_seq: Some(command_seq),
+                });
+            }
+        }
+        ClientWsCommand::LoadDrmTrack {
+            command_seq,
+            locator_id,
+            track,
+            account_tier,
+            start_position_ms,
+            preferred_output_id,
+        } => {
+            coord.claim_session_if_needed(conn_id);
+            let track_id = track.track_id.clone();
+            if let Err(reason) = coord
+                .load_drm_track(
+                    command_seq,
+                    locator_id.clone(),
+                    track,
+                    account_tier,
+                    start_position_ms,
+                    preferred_output_id,
+                )
+                .await
+            {
+                let _ = out_tx.send(ServerWsEvent::DrmFallbackRequired {
+                    track_id,
+                    locator_id,
+                    reason,
                     command_seq: Some(command_seq),
                 });
             }

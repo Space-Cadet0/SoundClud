@@ -11,10 +11,10 @@ Digital audio output in both modes is locked at **`0 dB` Bit-Perfect unity gain*
 
 ## Part 1 — Zero-Terminal macOS Installation (`.dmg` GUI App)
 
-A **single Universal 2 disk image (`SoundClud-v0.1.1-macOS-Universal.dmg`)** runs natively on **both** Apple Silicon Macs (`M1` / `M2` / `M3` / `M4`) **and** Intel Macs (`x86_64`, macOS 11 Big Sur / macOS 12 Monterey+, including the Late 2014 Intel Mac Mini) with **zero Terminal commands, zero `sudo`, and zero Homebrew**.
+A **single Universal 2 disk image (`SoundClud-v0.1.2-macOS-Universal.dmg`)** runs natively on **both** Apple Silicon Macs (`M1` / `M2` / `M3` / `M4`) **and** Intel Macs (`x86_64`, macOS 11 Big Sur / macOS 12 Monterey+, including the Late 2014 Intel Mac Mini) with **zero Terminal commands, zero `sudo`, and zero Homebrew**.
 
 ### Step 1: Open the Disk Image & Install `SoundClud.app`
-1. Download **`SoundClud-v0.1.1-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) (or open `dist/SoundClud-v0.1.1-macOS-Universal.dmg`).
+1. Download **`SoundClud-v0.1.2-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) (or open `dist/SoundClud-v0.1.2-macOS-Universal.dmg`).
 2. Double-click the `.dmg` file and drag **`SoundClud.app`** onto the **`Applications`** folder shortcut.
    *(If you double-click `SoundClud.app` directly inside the disk image, it will offer a 1-click **Copy to Applications & Open** button automatically.)*
 3. Open **`SoundClud`** from **Applications** (or Spotlight / Launchpad).
@@ -70,7 +70,7 @@ Once **Handoff** is **On**, use `https://soundcloud.com` **100% normally**:
 | **Waveform Scrubbing** | Click or drag anywhere along SoundCloud's orange waveform—even hours into a long DJ mix. |
 | **MacBook Hardware Media Keys** | Press **`F7` (Previous)**, **`F8` (Play/Pause)**, and **`F9` (Next)** on your keyboard even when your browser is in the background. |
 | **Volume Control (`0 dB` Bit-Perfect)** | Digital output stays locked at `0 dB` unity gain. On **Denon/Marantz HEOS**, adjust analog master volume & mute from your **physical knob/remote** or remotely from **SoundClud's Popup & player-bar Cast Pill**; on **Optical TOSLINK**, use your physical amplifier knob/remote. |
-| **Widevine DRM Tracks (`Mixed Queues`)** | If a single major-label track uses hardware Widevine DRM, the pill shows **`Widevine DRM • Local`**, plays that full song locally, and **automatically resumes Hi-Fi TOSLINK/HEOS handoff on the very next track**. |
+| **Widevine DRM Tracks (`Mixed Queues`)** | On **Denon/Marantz HEOS** (once SoundCloud is linked in the HEOS mobile app), SoundClud **automatically plays Widevine DRM tracks directly on your amplifier (`HEOS Cloud (DRM)`)** with full waveform scrubbing and returns to `0 dB` `256 kbps` Go+ HQ FLAC on the next track. On TOSLINK or unlinked amps, it plays that single song locally (`Widevine DRM • Local`) and auto-resumes Hi-Fi handoff next track. |
 | **Switch Back to Laptop Speakers** | Click the SoundClud player-bar pill (or flip the popup switch to **Off**) to return immediately to normal laptop playback. |
 
 ---
@@ -106,7 +106,7 @@ For Linux (`x86_64` / `aarch64`, `systemd --user`) or headless SSH automation wi
 ```bash
 # Build native release receiver + macOS Universal DMG (on macOS)
 cargo build --release --bin soundclud-receiver
-npm run package:macos-dmg   # macOS only: outputs dist/SoundClud-v0.1.1-macOS-Universal.dmg
+npm run package:macos-dmg   # macOS only: outputs dist/SoundClud-v0.1.2-macOS-Universal.dmg
 
 # CLI install (add --heos-only for pure-Rust HEOS mode, or --keep-awake on headless macOS)
 ./packaging/install/install.sh --bin-source ./target/release/soundclud-receiver

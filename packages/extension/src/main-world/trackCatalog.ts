@@ -612,6 +612,34 @@ export class SoundCloudTrackCatalog {
     };
   }
 
+  public buildDrmHandoffDescriptor(
+    track: CatalogTrackEntry,
+    session: SessionSnapshot,
+    startPositionMs = 0,
+  ): {
+    readonly locatorId: string;
+    readonly track: TrackMetadata;
+    readonly accountTier: SessionSnapshot['accountTier'];
+    readonly startPositionMs: number;
+  } {
+    const trackMeta: TrackMetadata = {
+      trackId: track.trackId,
+      permalinkUrl: track.permalinkUrl,
+      title: track.title,
+      artist: track.artist,
+      ...(track.artworkUrl !== undefined ? { artworkUrl: track.artworkUrl } : {}),
+      durationMs: track.durationMs,
+      ...(track.waveformUrl !== undefined ? { waveformUrl: track.waveformUrl } : {}),
+    };
+    this.locatorCounter += 1;
+    return {
+      locatorId: `${generateLocatorId(track.trackId)}-drm-${String(this.locatorCounter)}`,
+      track: trackMeta,
+      accountTier: session.accountTier,
+      startPositionMs: Math.max(0, Math.round(startPositionMs)),
+    };
+  }
+
   private findTrackByResolveUrlInternal(url: string): CatalogTrackEntry | undefined {
     const urnMatch = TRACK_URN_REGEX.exec(url);
     if (urnMatch?.[1] !== undefined) {

@@ -7,7 +7,11 @@
 
 import { PROTOCOL_VERSION } from './constants.js';
 import type { OutputDevice } from './outputs.js';
-import type { StreamLocatorPayload } from './soundcloud.js';
+import type {
+  AccountTier,
+  StreamLocatorPayload,
+  TrackMetadata,
+} from './soundcloud.js';
 import type { PlaybackTelemetry, ReceiverConfig } from './telemetry.js';
 
 export const STOP_REASONS = [
@@ -37,6 +41,16 @@ export interface LoadTrackWsCommand {
   readonly type: 'load_track';
   readonly commandSeq: number;
   readonly locator: StreamLocatorPayload;
+  readonly preferredOutputId?: string;
+}
+
+export interface LoadDrmTrackWsCommand {
+  readonly type: 'load_drm_track';
+  readonly commandSeq: number;
+  readonly locatorId: string;
+  readonly track: TrackMetadata;
+  readonly accountTier: AccountTier;
+  readonly startPositionMs: number;
   readonly preferredOutputId?: string;
 }
 
@@ -92,6 +106,7 @@ export interface PingWsCommand {
 export type ClientWsCommand =
   | HelloWsCommand
   | LoadTrackWsCommand
+  | LoadDrmTrackWsCommand
   | SetPausedWsCommand
   | SeekWsCommand
   | PreloadNextWsCommand
@@ -139,6 +154,14 @@ export interface TrackEndedWsEvent {
   readonly locatorId: string;
 }
 
+export interface DrmFallbackRequiredWsEvent {
+  readonly type: 'drm_fallback_required';
+  readonly trackId: string;
+  readonly locatorId: string;
+  readonly reason: string;
+  readonly commandSeq?: number;
+}
+
 export interface RefreshLocatorRequestWsEvent {
   readonly type: 'refresh_locator_request';
   readonly requestId: string;
@@ -172,6 +195,7 @@ export type ServerWsEvent =
   | OutputsUpdatedWsEvent
   | VolumeChangedWsEvent
   | TrackEndedWsEvent
+  | DrmFallbackRequiredWsEvent
   | RefreshLocatorRequestWsEvent
   | SessionClaimedWsEvent
   | ErrorWsEvent

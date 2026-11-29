@@ -12,8 +12,8 @@ import {
 import type { OutputDeviceKind, VolumeControlMode } from './outputs.js';
 import type {
   AccountTier,
-  PlayableProtocol,
   StreamQualityTier,
+  TelemetryProtocol,
   TrackMetadata,
 } from './soundcloud.js';
 
@@ -33,7 +33,7 @@ export type PlaybackPhase = (typeof PLAYBACK_PHASES)[number];
 export interface ActiveStreamTelemetry {
   readonly preset: string;
   readonly quality: StreamQualityTier;
-  readonly protocol: PlayableProtocol;
+  readonly protocol: TelemetryProtocol;
   readonly bitrateKbps: number;
   readonly accountTier: AccountTier;
   readonly hlsRefreshCount: number;

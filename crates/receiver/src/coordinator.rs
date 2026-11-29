@@ -1,12 +1,13 @@
-use crate::backends::heos_upnp::{HeosBackendConfig, HeosUpnpBackend};
+use crate::backends::heos_upnp::{HeosBackendConfig, HeosNativeDrmLoadRequest, HeosUpnpBackend};
 use crate::backends::local_mpv::{LocalMpvBackend, LocalMpvConfig};
 use crate::backends::{AudioBackend, BackendEvent, BackendLoadRequest, BackendStatusSnapshot};
 use crate::discovery::MdnsResponder;
 use crate::hls_proxy::{HlsProxy, HlsSession, LocatorRefreshCallback};
 use crate::protocol::{
-    now_timestamp_ms, ActiveStreamTelemetry, OutputDevice, OutputDeviceKind, PeerReceiverSummary,
-    PlaybackPhase, PlaybackTelemetry, ReceiverConfig, RefreshLocatorReason, ServerWsEvent,
-    StreamLocatorPayload, UpdateConfigRequest, PROTOCOL_VERSION,
+    now_timestamp_ms, AccountTier, ActiveStreamTelemetry, OutputDevice, OutputDeviceKind,
+    PeerReceiverSummary, PlaybackPhase, PlaybackTelemetry, ReceiverConfig, RefreshLocatorReason,
+    ServerWsEvent, StreamLocatorPayload, StreamQualityTier, TelemetryProtocol, TrackMetadata,
+    UpdateConfigRequest, PROTOCOL_VERSION,
 };
 use crate::security::{generate_random_hex_token, PersistedReceiverState};
 use std::collections::{HashMap, VecDeque};
@@ -41,6 +42,7 @@ pub struct ReceiverCoordinator {
     mdns: RwLock<Option<MdnsResponder>>,
     cached_outputs: RwLock<Vec<OutputDevice>>,
     active_session: RwLock<Option<Arc<HlsSession>>>,
+    active_drm_track: RwLock<Option<(TrackMetadata, AccountTier)>>,
     preloaded_session: RwLock<Option<Arc<HlsSession>>>,
     heos_streams: RwLock<VecDeque<(String, Arc<HlsSession>)>>,
     backend_snapshot: RwLock<BackendStatusSnapshot>,
@@ -79,6 +81,7 @@ impl ReceiverCoordinator {
             mdns: RwLock::new(None),
             cached_outputs: RwLock::new(Vec::new()),
             active_session: RwLock::new(None),
+            active_drm_track: RwLock::new(None),
             preloaded_session: RwLock::new(None),
             heos_streams: RwLock::new(VecDeque::new()),
             backend_snapshot: RwLock::new(BackendStatusSnapshot::default()),
@@ -313,10 +316,27 @@ impl ReceiverCoordinator {
                 Some(ActiveStreamTelemetry {
                     preset: desc.preset,
                     quality: desc.quality,
-                    protocol: desc.protocol,
+                    protocol: desc.protocol.into(),
                     bitrate_kbps: desc.bitrate_kbps,
                     account_tier: s.account_tier(),
                     hls_refresh_count: s.hls_refresh_count(),
+                }),
+            )
+        } else if let Some((drm_track, tier)) = self
+            .active_drm_track
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            (
+                Some(drm_track),
+                Some(ActiveStreamTelemetry {
+                    preset: "heos_native_sc".to_string(),
+                    quality: StreamQualityTier::Sq,
+                    protocol: TelemetryProtocol::HeosNativeSc,
+                    bitrate_kbps: 128,
+                    account_tier: tier,
+                    hls_refresh_count: 0,
                 }),
             )
         } else {
@@ -930,6 +950,10 @@ impl ReceiverCoordinator {
         if let Some(old) = prev_session {
             self.hls_proxy.remove_session(&old.session_id);
         }
+        *self
+            .active_drm_track
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
         let port = self.local_http_port.load(Ordering::Relaxed);
         let heos_token = if target_dev.kind == OutputDeviceKind::HeosUpnp {
@@ -979,6 +1003,122 @@ impl ReceiverCoordinator {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = active_snap;
 
+        self.last_acked_seq.store(command_seq, Ordering::SeqCst);
+        self.broadcast_state_tick();
+        Ok(())
+    }
+
+    pub async fn load_drm_track(
+        self: &Arc<Self>,
+        command_seq: u64,
+        locator_id: String,
+        track: TrackMetadata,
+        account_tier: AccountTier,
+        start_position_ms: u64,
+        preferred_output_id: Option<String>,
+    ) -> Result<(), String> {
+        let mut outputs = self.outputs_snapshot();
+        if outputs.is_empty() {
+            outputs = self.refresh_outputs().await;
+        }
+        if let Some(pref) = &preferred_output_id {
+            if !outputs.iter().any(|o| &o.id == pref) {
+                outputs = self.refresh_outputs().await;
+            }
+        }
+
+        let cfg = self.config_snapshot();
+        let chosen_id = preferred_output_id
+            .or(cfg.active_output_id.clone())
+            .or_else(|| {
+                outputs
+                    .iter()
+                    .find(|o| o.is_recommended_default)
+                    .or_else(|| outputs.first())
+                    .map(|o| o.id.clone())
+            })
+            .ok_or_else(|| "no audio output devices discovered".to_string())?;
+
+        let target_dev = outputs
+            .iter()
+            .find(|o| o.id == chosen_id)
+            .cloned()
+            .ok_or_else(|| format!("selected output '{chosen_id}' is unavailable"))?;
+
+        if target_dev.kind != OutputDeviceKind::HeosUpnp {
+            self.last_acked_seq.store(command_seq, Ordering::SeqCst);
+            return Err(
+                "Active output does not support native HEOS SoundCloud DRM playback".to_string(),
+            );
+        }
+
+        if cfg.active_output_id.as_deref() != Some(&chosen_id) {
+            let _ = self
+                .update_config(UpdateConfigRequest {
+                    active_output_id: Some(chosen_id.clone()),
+                    optical_idle_keepalive: None,
+                    optical_dither_subaudible: None,
+                })
+                .await?;
+        }
+
+        let prev_session = self
+            .active_session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(old) = prev_session {
+            self.hls_proxy.remove_session(&old.session_id);
+        }
+        *self
+            .active_drm_track
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((track.clone(), account_tier));
+
+        *self
+            .backend_snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = BackendStatusSnapshot {
+            phase: PlaybackPhase::Loading,
+            position_ms: start_position_ms,
+            duration_ms: track.duration_ms,
+            buffered_ms: start_position_ms,
+            error_code: None,
+            error_message: None,
+        };
+
+        self.ensure_heos_cli_listener(Some(&target_dev.id));
+        let res = self
+            .heos_backend
+            .load_native_soundcloud(HeosNativeDrmLoadRequest {
+                output_id: chosen_id,
+                locator_id,
+                track,
+                start_position_ms,
+            })
+            .await;
+
+        if let Err(reason) = res {
+            *self
+                .active_drm_track
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *self
+                .backend_snapshot
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                BackendStatusSnapshot::default();
+            self.last_acked_seq.store(command_seq, Ordering::SeqCst);
+            self.broadcast_state_tick();
+            return Err(reason);
+        }
+
+        *self
+            .backend_snapshot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            self.heos_backend.status_snapshot();
         self.last_acked_seq.store(command_seq, Ordering::SeqCst);
         self.broadcast_state_tick();
         Ok(())
@@ -1066,6 +1206,10 @@ impl ReceiverCoordinator {
 
         *self
             .active_session
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .active_drm_track
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self

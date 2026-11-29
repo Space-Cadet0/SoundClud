@@ -14,6 +14,7 @@ export type DiscoveredOutput = OutputDevice;
 declare module './outputs.js' {
   interface OutputCapabilities {
     readonly supportsHardwareVolume?: boolean | undefined;
+    readonly supportsNativeDrmHandoff?: boolean | undefined;
     readonly volumeMinLevel?: number | undefined;
     readonly volumeMaxLevel?: number | undefined;
     readonly volumeStep?: number | undefined;

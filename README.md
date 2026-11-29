@@ -30,9 +30,9 @@
 
 ## Architectural Highlights
 
-1. **Always-Default SoundCloud Go+ High Quality (`256 kbps` AAC) With Zero Separate Login**:
+1. **Always-Default SoundCloud Go+ High Quality (`256 kbps` AAC) + Native HEOS DRM Handoff**:
    - Piggybacks seamlessly and ephemereally on your existing `soundcloud.com` login session (`chrome.storage.session` + `RedactedSecret` RAM-only on receiver; zero `"cookies"` permission, zero credentials written to disk).
-   - Overrides SoundCloud Web's client-side `sq` default to automatically select **`aac_256k` (`quality: "hq"`, 256 kbps AAC-LC @ 44.1 kHz)** over `hls` and `encrypted-hls` (`AES-128`), with automatic local fallback (`drm_local_fallback`) for single Widevine-only tracks so mixed queues never stall.
+   - Overrides SoundCloud Web's client-side `sq` default to automatically select **`aac_256k` (`quality: "hq"`, 256 kbps AAC-LC @ 44.1 kHz)** over `hls` and `encrypted-hls` (`AES-128`), and when a major-label track is locked to Widevine CENC DRM, **automatically launches that exact `trackId` directly on your Denon/Marantz HEOS amplifier's built-in SoundCloud engine** (with full waveform scrubbing, play/pause, OLED metadata, and automatic return to `0 dB` Go+ HQ FLAC on the next track—or clean local browser fallback if HEOS SoundCloud isn't linked).
 2. **Dual Strictly Independent `0 dB` Bit-Perfect Output Backends**:
    - **Use Case 1 (`LocalMpvBackend`)**: Physical `44,100 Hz` CoreAudio format locking (`--coreaudio-change-physical-format=yes`), `0 dB` unity gain, and continuous idle optical S/PDIF carrier keepalive (`anullsrc`).
    - **Use Case 2 (`HeosUpnpBackend`)**: Zero-config SSDP/mDNS/HEOS CLI discovery (`ACT-Denon:1` / `TCP 1255`), hands-free Network Standby auto-wake (`Host MCU :23` + `ACT:1`), `VORBIS_COMMENT` + `DIDL-Lite` front-OLED Track/Artist/Duration display, non-intrusive `60s` anti-standby playback keepalives, pure-Rust `44,100 Hz / 24-bit` `0 dB` Lossless FLAC HTTP streaming (`~350–650 ms` warm start & `HTTP 206` byte-range scrub), and bidirectional HEOS CLI (`:1255`) hardware analog preamplifier Master Volume & Mute control in both the Extension Popup and SoundCloud player-bar Cast Pill.
@@ -68,10 +68,10 @@ SoundClud/
 
 ## Quick Start
 
-### Zero-Terminal macOS GUI Install (`SoundClud-v0.1.1-macOS-Universal.dmg`)
+### Zero-Terminal macOS GUI Install (`SoundClud-v0.1.2-macOS-Universal.dmg`)
 Works natively on **both** Apple Silicon (`M1`–`M4`) and Intel (`x86_64`, **macOS 12 Monterey+**, including the 2014 Intel Mac Mini) with **zero Terminal, zero `sudo`, and zero Homebrew**:
 
-1. Open **`SoundClud-v0.1.1-macOS-Universal.dmg`** (from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) or built locally via `npm run package:macos-dmg`) and drag **`SoundClud.app`** into **`Applications`**.
+1. Open **`SoundClud-v0.1.2-macOS-Universal.dmg`** (from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) or built locally via `npm run package:macos-dmg`) and drag **`SoundClud.app`** into **`Applications`**.
 2. Launch **`SoundClud.app`**, select **Direct HEOS Network Mode** (laptop/desktop -> Denon/Marantz HEOS) or **Optical TOSLINK + HEOS Server Mode** (headless Mac Mini -> Optical S/PDIF), and click **`Install & Start Receiver`**.
 3. Under **Step 2 — Browser Extension Setup** inside `SoundClud.app`, click **`Copy "chrome://extensions" & Open Browser`** and **`Show Extension Folder in Finder`**, enable **Developer mode** in `chrome://extensions`, and drag **`SoundClud Chrome Extension`** onto the tab.
 4. Open `https://soundcloud.com` and select your **HEOS Amplifier** or **Optical Out** from the player-bar cast pill.

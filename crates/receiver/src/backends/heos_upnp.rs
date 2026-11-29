@@ -3,8 +3,10 @@ use crate::backends::heos_discovery::{
 };
 use crate::backends::heos_mcu::{
     activate_host_mcu_zone, assert_heos_cli_play_state, check_host_mcu_power, extract_device_ip,
-    get_heos_cli_volume, keepalive_host_mcu, ping_heos_cli_keepalive, resolve_heos_player_pid,
-    resolve_mcu_port, set_heos_cli_mute, set_heos_cli_volume, McuPowerStatus,
+    get_heos_cli_volume, keepalive_host_mcu, ping_heos_cli_keepalive,
+    play_heos_native_soundcloud_track, resolve_heos_player_pid, resolve_heos_soundcloud_source_sid,
+    resolve_mcu_port, set_heos_cli_mute, set_heos_cli_play_state, set_heos_cli_volume,
+    McuPowerStatus,
 };
 use crate::backends::heos_soap::{
     avt_get_position_info, avt_get_transport_info, avt_pause, avt_play, avt_seek_rel_time,
@@ -16,7 +18,7 @@ use crate::backends::{
 };
 use crate::flac_streamer::compute_flac_stream_plan;
 use crate::hls_proxy::HlsSession;
-use crate::protocol::{OutputDevice, OutputDeviceKind, PlaybackPhase, StandbyState};
+use crate::protocol::{OutputDevice, OutputDeviceKind, PlaybackPhase, StandbyState, TrackMetadata};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, RwLock};
@@ -116,6 +118,20 @@ pub const HEOS_STEADY_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// Default interval for anti-auto-standby Host-MCU ping and HEOS CLI heartbeat.
 pub const HEOS_DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Deadlines for querying `browse/get_music_sources` and `browse/add_to_queue` on HEOS CLI.
+pub const HEOS_NATIVE_SOURCE_TIMEOUT_LOOPBACK: Duration = Duration::from_millis(800);
+pub const HEOS_NATIVE_SOURCE_TIMEOUT_HARDWARE: Duration = Duration::from_millis(2_500);
+pub const HEOS_NATIVE_QUEUE_TIMEOUT_LOOPBACK: Duration = Duration::from_millis(1_500);
+pub const HEOS_NATIVE_QUEUE_TIMEOUT_HARDWARE: Duration = Duration::from_millis(6_000);
+
+#[derive(Debug, Clone)]
+pub struct HeosNativeDrmLoadRequest {
+    pub output_id: String,
+    pub locator_id: String,
+    pub track: TrackMetadata,
+    pub start_position_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HeosBackendConfig {
     pub enable_lan_multicast: bool,
@@ -139,13 +155,57 @@ impl Default for HeosBackendConfig {
     }
 }
 
+enum HeosSessionSource {
+    LocalFlac {
+        session: Arc<HlsSession>,
+        local_http_port: u16,
+        capability_token: String,
+    },
+    NativeSoundCloud {
+        track: TrackMetadata,
+        locator_id: String,
+        sid: u32,
+        pid: i64,
+    },
+}
+
+impl HeosSessionSource {
+    fn effective_duration_ms(&self) -> u64 {
+        match self {
+            Self::LocalFlac { session, .. } => session.effective_duration_ms(),
+            Self::NativeSoundCloud { track, .. } => track.duration_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ExpectedTrackUri {
+    Exact(String),
+    NativeSoundCloudTrackId(String),
+}
+
+impl ExpectedTrackUri {
+    fn matches(&self, uri: Option<&str>) -> bool {
+        let Some(u) = uri else {
+            return true;
+        };
+        match self {
+            Self::Exact(expected) => u == expected,
+            Self::NativeSoundCloudTrackId(track_id) => {
+                let lower = u.to_ascii_lowercase();
+                let tid = track_id.to_ascii_lowercase();
+                lower.contains(&format!("soundcloud:tracks:{tid}"))
+                    || lower.contains(&format!("soundcloud%3atracks%3a{tid}"))
+            }
+        }
+    }
+}
+
 struct ActiveHeosSession {
     endpoint: HeosDiscoveredEndpoint,
-    session: Arc<HlsSession>,
-    local_http_port: u16,
-    capability_token: String,
+    source: HeosSessionSource,
     anchor_start_ms: u64,
-    expected_stream_url: String,
+    expected_uri: ExpectedTrackUri,
     paused_via_stop: bool,
     paused_position_ms: u64,
     poller: JoinHandle<()>,
@@ -153,11 +213,12 @@ struct ActiveHeosSession {
 
 struct PollerParams {
     endpoint: HeosDiscoveredEndpoint,
-    expected_stream_url: String,
+    expected_uri: ExpectedTrackUri,
     track_id: String,
     locator_id: String,
     track_dur_ms: u64,
-    anchor_start_ms: u64,
+    rel_time_anchor_ms: u64,
+    progress_origin_ms: u64,
 }
 
 struct SharedHeosState {
@@ -617,12 +678,9 @@ impl HeosUpnpBackend {
                     avt_get_position_info(&client, &params.endpoint.avt_control_url).await
                 {
                     last_track_uri.clone_from(&pos.track_uri);
-                    let uri_ok = pos
-                        .track_uri
-                        .as_deref()
-                        .is_none_or(|u| u == params.expected_stream_url);
+                    let uri_ok = params.expected_uri.matches(pos.track_uri.as_deref());
                     if uri_ok {
-                        let abs_pos = params.anchor_start_ms.saturating_add(pos.rel_time_ms);
+                        let abs_pos = params.rel_time_anchor_ms.saturating_add(pos.rel_time_ms);
                         let maybe_snap = {
                             let mut s = shared
                                 .write()
@@ -660,9 +718,7 @@ impl HeosUpnpBackend {
                 if let Ok(state_str) =
                     avt_get_transport_info(&client, &params.endpoint.avt_control_url).await
                 {
-                    let uri_ok = last_track_uri
-                        .as_deref()
-                        .is_none_or(|u| u == params.expected_stream_url);
+                    let uri_ok = params.expected_uri.matches(last_track_uri.as_deref());
                     match state_str.as_str() {
                         "PLAYING" => {
                             consecutive_stopped_polls = 0;
@@ -706,7 +762,7 @@ impl HeosUpnpBackend {
                                         compute_heos_near_end_window(params.track_dur_ms);
                                     let progressed = has_playback_progressed(
                                         cur_pos_ms,
-                                        params.anchor_start_ms,
+                                        params.progress_origin_ms,
                                         params.track_dur_ms,
                                     );
                                     let near_end = progressed
@@ -843,6 +899,221 @@ impl HeosUpnpBackend {
             }
         })
     }
+
+    /// Attempts to play a Widevine-DRM-protected SoundCloud track directly on the HEOS
+    /// amplifier's built-in SoundCloud music service (`heos://browse/add_to_queue` on `:1255`).
+    ///
+    /// On failure (e.g. SoundCloud not linked in the user's HEOS mobile app, `eid=8`, or
+    /// unsupported firmware), resets backend state cleanly to `Idle` and returns `Err(reason)`
+    /// so the coordinator can emit `DrmFallbackRequired` without leaving a stale `Error` phase.
+    pub async fn load_native_soundcloud(
+        &self,
+        req: HeosNativeDrmLoadRequest,
+    ) -> Result<(), String> {
+        let _tx_guard = self.transport_lock.lock().await;
+
+        let reset_to_idle = || {
+            let snap = {
+                let mut s = self
+                    .shared
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                s.snapshot = BackendStatusSnapshot::default();
+                s.transition_guard_until = None;
+                s.snapshot.clone()
+            };
+            let _ = self.event_tx.send(BackendEvent::StateChanged(snap));
+        };
+
+        let mut endpoint = match self.resolve_endpoint(&req.output_id).await {
+            Ok(ep) => ep,
+            Err(e) => {
+                reset_to_idle();
+                return Err(e);
+            }
+        };
+
+        if endpoint.cli_port == 0 {
+            reset_to_idle();
+            return Err(
+                "HEOS CLI port is unavailable for native SoundCloud DRM handoff".to_string(),
+            );
+        }
+
+        if let Some(prev) = self.active.lock().await.take() {
+            prev.poller.abort();
+            if prev.endpoint.output_id != endpoint.output_id {
+                let _ = avt_stop(&self.client, &prev.endpoint.avt_control_url).await;
+            }
+        }
+
+        let track_dur_ms = req.track.duration_ms;
+        {
+            let mut s = self
+                .shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.snapshot = BackendStatusSnapshot {
+                phase: PlaybackPhase::Loading,
+                position_ms: req.start_position_ms,
+                duration_ms: track_dur_ms,
+                buffered_ms: req.start_position_ms,
+                error_code: None,
+                error_message: None,
+            };
+            s.last_keepalive_at.get_or_insert_with(Instant::now);
+        }
+
+        if let Err(e) = self.ensure_device_awake(&mut endpoint).await {
+            reset_to_idle();
+            return Err(e);
+        }
+
+        let device_ip = extract_device_ip(&endpoint.avt_control_url, endpoint.ip);
+        let pid = match endpoint.heos_pid {
+            Some(p) => p,
+            None => match resolve_heos_player_pid(
+                device_ip,
+                endpoint.cli_port,
+                HEOS_PID_RESOLVE_TIMEOUT,
+            )
+            .await
+            {
+                Some(p) => {
+                    endpoint.heos_pid = Some(p);
+                    if let Some(ep) = self
+                        .shared
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .endpoints
+                        .get_mut(&endpoint.output_id)
+                    {
+                        ep.heos_pid = Some(p);
+                    }
+                    p
+                }
+                None => {
+                    reset_to_idle();
+                    return Err(
+                        "Failed to resolve HEOS player PID for native DRM handoff".to_string()
+                    );
+                }
+            },
+        };
+
+        let (src_timeout, queue_timeout) = if device_ip.is_loopback() {
+            (
+                HEOS_NATIVE_SOURCE_TIMEOUT_LOOPBACK,
+                HEOS_NATIVE_QUEUE_TIMEOUT_LOOPBACK,
+            )
+        } else {
+            (
+                HEOS_NATIVE_SOURCE_TIMEOUT_HARDWARE,
+                HEOS_NATIVE_QUEUE_TIMEOUT_HARDWARE,
+            )
+        };
+
+        let sid = {
+            let _cli_guard = self.cli_command_lock.lock().await;
+            let resolved_sid =
+                match resolve_heos_soundcloud_source_sid(device_ip, endpoint.cli_port, src_timeout)
+                    .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        reset_to_idle();
+                        return Err(e);
+                    }
+                };
+            if let Err(e) = play_heos_native_soundcloud_track(
+                device_ip,
+                endpoint.cli_port,
+                pid,
+                resolved_sid,
+                &req.track.track_id,
+                queue_timeout,
+            )
+            .await
+            {
+                reset_to_idle();
+                return Err(e);
+            }
+            resolved_sid
+        };
+
+        let guard_dur = transition_guard_duration_for_track(track_dur_ms);
+        self.shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transition_guard_until = Some(Instant::now() + guard_dur);
+
+        if req.start_position_ms > 0 {
+            let wait_budget = if device_ip.is_loopback() {
+                Duration::from_millis(400)
+            } else {
+                Duration::from_millis(2_500)
+            };
+            let seek_deadline = tokio::time::Instant::now() + wait_budget;
+            while tokio::time::Instant::now() < seek_deadline {
+                if let Ok(state) =
+                    avt_get_transport_info(&self.client, &endpoint.avt_control_url).await
+                {
+                    if state.eq_ignore_ascii_case("PLAYING") {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = avt_seek_rel_time(
+                &self.client,
+                &endpoint.avt_control_url,
+                req.start_position_ms,
+            )
+            .await;
+        }
+
+        let expected_uri = ExpectedTrackUri::NativeSoundCloudTrackId(req.track.track_id.clone());
+        let poller = self.spawn_poller(PollerParams {
+            endpoint: endpoint.clone(),
+            expected_uri: expected_uri.clone(),
+            track_id: req.track.track_id.clone(),
+            locator_id: req.locator_id.clone(),
+            track_dur_ms,
+            rel_time_anchor_ms: 0,
+            progress_origin_ms: req.start_position_ms,
+        });
+
+        *self.active.lock().await = Some(ActiveHeosSession {
+            endpoint,
+            source: HeosSessionSource::NativeSoundCloud {
+                track: req.track,
+                locator_id: req.locator_id,
+                sid,
+                pid,
+            },
+            anchor_start_ms: 0,
+            expected_uri,
+            paused_via_stop: false,
+            paused_position_ms: req.start_position_ms,
+            poller,
+        });
+
+        let snap = {
+            let mut s = self
+                .shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            s.snapshot.phase = PlaybackPhase::Playing;
+            s.snapshot.duration_ms = track_dur_ms;
+            s.snapshot.buffered_ms = req
+                .start_position_ms
+                .saturating_add(10_000)
+                .min(track_dur_ms);
+            s.snapshot.clone()
+        };
+        let _ = self.event_tx.send(BackendEvent::StateChanged(snap));
+        Ok(())
+    }
 }
 
 #[must_use]
@@ -958,23 +1229,27 @@ impl AudioBackend for HeosUpnpBackend {
                 }
             };
 
+            let expected_uri = ExpectedTrackUri::Exact(stream_url);
             let poller = self.spawn_poller(PollerParams {
                 endpoint: endpoint.clone(),
-                expected_stream_url: stream_url.clone(),
+                expected_uri: expected_uri.clone(),
                 track_id: req.session.track.track_id.clone(),
                 locator_id: req.session.locator_id(),
                 track_dur_ms: req.session.effective_duration_ms(),
-                anchor_start_ms: req.start_position_ms,
+                rel_time_anchor_ms: req.start_position_ms,
+                progress_origin_ms: req.start_position_ms,
             });
 
             let final_dur = req.session.effective_duration_ms();
             *self.active.lock().await = Some(ActiveHeosSession {
                 endpoint,
-                session: req.session,
-                local_http_port: req.local_http_port,
-                capability_token: token,
+                source: HeosSessionSource::LocalFlac {
+                    session: req.session,
+                    local_http_port: req.local_http_port,
+                    capability_token: token,
+                },
                 anchor_start_ms: req.start_position_ms,
-                expected_stream_url: stream_url,
+                expected_uri,
                 paused_via_stop: false,
                 paused_position_ms: req.start_position_ms,
                 poller,
@@ -1004,86 +1279,143 @@ impl AudioBackend for HeosUpnpBackend {
                 .as_mut()
                 .ok_or_else(|| "no active HEOS session".to_string())?;
 
-            let track_dur_ms = active.session.effective_duration_ms();
+            let track_dur_ms = active.source.effective_duration_ms();
             let guard_dur = transition_guard_duration_for_track(track_dur_ms);
             self.shared
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .transition_guard_until = Some(Instant::now() + guard_dur);
 
-            if paused {
-                if avt_pause(&self.client, &active.endpoint.avt_control_url)
-                    .await
-                    .is_ok()
-                {
-                    active.paused_via_stop = false;
-                } else {
-                    let cur_pos = self
-                        .shared
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .snapshot
-                        .position_ms;
-                    avt_stop(&self.client, &active.endpoint.avt_control_url).await?;
-                    active.paused_via_stop = true;
-                    active.paused_position_ms = cur_pos;
-                    tracing::info!(
-                        output_id = %active.endpoint.output_id,
-                        position_ms = cur_pos,
-                        "HEOS renderer rejected Pause; fell back to Stop with saved resume position"
-                    );
-                }
-            } else {
-                let reanchor_pos = if active.paused_via_stop {
-                    Some(active.paused_position_ms)
-                } else if avt_play(&self.client, &active.endpoint.avt_control_url)
-                    .await
-                    .is_err()
-                {
-                    Some(
-                        self.shared
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .snapshot
-                            .position_ms,
-                    )
-                } else {
-                    if let Some(pid) = active.endpoint.heos_pid {
-                        if active.endpoint.cli_port > 0 {
-                            let device_ip = extract_device_ip(
-                                &active.endpoint.avt_control_url,
-                                active.endpoint.ip,
+            let device_ip = extract_device_ip(&active.endpoint.avt_control_url, active.endpoint.ip);
+
+            match &active.source {
+                HeosSessionSource::NativeSoundCloud { pid, .. } => {
+                    let cli_pid = *pid;
+                    if paused {
+                        if avt_pause(&self.client, &active.endpoint.avt_control_url)
+                            .await
+                            .is_err()
+                        {
+                            let _cli_guard = self.cli_command_lock.lock().await;
+                            if !set_heos_cli_play_state(
+                                device_ip,
+                                active.endpoint.cli_port,
+                                cli_pid,
+                                true,
+                            )
+                            .await
+                            {
+                                return Err(
+                                    "Failed to pause native HEOS SoundCloud session".to_string()
+                                );
+                            }
+                        }
+                    } else if avt_play(&self.client, &active.endpoint.avt_control_url)
+                        .await
+                        .is_err()
+                    {
+                        let _cli_guard = self.cli_command_lock.lock().await;
+                        if !set_heos_cli_play_state(
+                            device_ip,
+                            active.endpoint.cli_port,
+                            cli_pid,
+                            false,
+                        )
+                        .await
+                        {
+                            return Err(
+                                "Failed to resume native HEOS SoundCloud session".to_string()
                             );
-                            assert_heos_cli_play_state(device_ip, active.endpoint.cli_port, pid)
-                                .await;
                         }
                     }
-                    None
-                };
-
-                if let Some(resume_ms) = reanchor_pos {
-                    let new_url = self
-                        .start_transport_at(
-                            &active.endpoint,
-                            &active.session,
-                            active.local_http_port,
-                            &active.capability_token,
-                            resume_ms,
-                        )
-                        .await?;
-                    let new_poller = self.spawn_poller(PollerParams {
-                        endpoint: active.endpoint.clone(),
-                        expected_stream_url: new_url.clone(),
-                        track_id: active.session.track.track_id.clone(),
-                        locator_id: active.session.locator_id(),
-                        track_dur_ms: active.session.effective_duration_ms(),
-                        anchor_start_ms: resume_ms,
-                    });
-                    active.poller.abort();
-                    active.poller = new_poller;
-                    active.anchor_start_ms = resume_ms;
-                    active.expected_stream_url = new_url;
                     active.paused_via_stop = false;
+                }
+                HeosSessionSource::LocalFlac {
+                    session,
+                    local_http_port,
+                    capability_token,
+                } => {
+                    let session_arc = Arc::clone(session);
+                    let port_val = *local_http_port;
+                    let token_val = capability_token.clone();
+
+                    if paused {
+                        if avt_pause(&self.client, &active.endpoint.avt_control_url)
+                            .await
+                            .is_ok()
+                        {
+                            active.paused_via_stop = false;
+                        } else {
+                            let cur_pos = self
+                                .shared
+                                .read()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .snapshot
+                                .position_ms;
+                            avt_stop(&self.client, &active.endpoint.avt_control_url).await?;
+                            active.paused_via_stop = true;
+                            active.paused_position_ms = cur_pos;
+                            tracing::info!(
+                                output_id = %active.endpoint.output_id,
+                                position_ms = cur_pos,
+                                "HEOS renderer rejected Pause; fell back to Stop with saved resume position"
+                            );
+                        }
+                    } else {
+                        let reanchor_pos = if active.paused_via_stop {
+                            Some(active.paused_position_ms)
+                        } else if avt_play(&self.client, &active.endpoint.avt_control_url)
+                            .await
+                            .is_err()
+                        {
+                            Some(
+                                self.shared
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .snapshot
+                                    .position_ms,
+                            )
+                        } else {
+                            if let Some(pid) = active.endpoint.heos_pid {
+                                if active.endpoint.cli_port > 0 {
+                                    assert_heos_cli_play_state(
+                                        device_ip,
+                                        active.endpoint.cli_port,
+                                        pid,
+                                    )
+                                    .await;
+                                }
+                            }
+                            None
+                        };
+
+                        if let Some(resume_ms) = reanchor_pos {
+                            let new_url = self
+                                .start_transport_at(
+                                    &active.endpoint,
+                                    &session_arc,
+                                    port_val,
+                                    &token_val,
+                                    resume_ms,
+                                )
+                                .await?;
+                            let expected_uri = ExpectedTrackUri::Exact(new_url);
+                            let new_poller = self.spawn_poller(PollerParams {
+                                endpoint: active.endpoint.clone(),
+                                expected_uri: expected_uri.clone(),
+                                track_id: session_arc.track.track_id.clone(),
+                                locator_id: session_arc.locator_id(),
+                                track_dur_ms: session_arc.effective_duration_ms(),
+                                rel_time_anchor_ms: resume_ms,
+                                progress_origin_ms: resume_ms,
+                            });
+                            active.poller.abort();
+                            active.poller = new_poller;
+                            active.anchor_start_ms = resume_ms;
+                            active.expected_uri = expected_uri;
+                            active.paused_via_stop = false;
+                        }
+                    }
                 }
             }
             drop(guard);
@@ -1113,7 +1445,7 @@ impl AudioBackend for HeosUpnpBackend {
                 .as_mut()
                 .ok_or_else(|| "no active HEOS session".to_string())?;
 
-            let track_dur_ms = active.session.effective_duration_ms();
+            let track_dur_ms = active.source.effective_duration_ms();
             let guard_dur = transition_guard_duration_for_track(track_dur_ms);
             let optim_snap = {
                 let mut s = self
@@ -1128,56 +1460,128 @@ impl AudioBackend for HeosUpnpBackend {
             };
             let _ = self.event_tx.send(BackendEvent::StateChanged(optim_snap));
 
-            let _ = active.session.prewarm_pcm_at(position_ms).await;
+            match &active.source {
+                HeosSessionSource::NativeSoundCloud {
+                    track,
+                    locator_id,
+                    sid,
+                    pid,
+                } => {
+                    let track_clone = track.clone();
+                    let locator_clone = locator_id.clone();
+                    let sc_sid = *sid;
+                    let cli_pid = *pid;
 
-            if active.paused_via_stop {
-                active.paused_position_ms = position_ms;
-            } else {
-                let track_dur_ms = active.session.effective_duration_ms();
-                let window_dur_ms = compute_flac_stream_plan(
-                    &active.session.track,
-                    track_dur_ms,
-                    active.anchor_start_ms,
-                )
-                .window_duration_ms;
-                let can_rel_seek = position_ms >= active.anchor_start_ms
-                    && (position_ms - active.anchor_start_ms) < window_dur_ms;
-
-                let rel_ok = if can_rel_seek {
-                    avt_seek_rel_time(
+                    if avt_seek_rel_time(
                         &self.client,
                         &active.endpoint.avt_control_url,
-                        position_ms - active.anchor_start_ms,
+                        position_ms,
                     )
                     .await
-                    .is_ok()
-                } else {
-                    false
-                };
+                    .is_err()
+                    {
+                        let device_ip =
+                            extract_device_ip(&active.endpoint.avt_control_url, active.endpoint.ip);
+                        let queue_timeout = if device_ip.is_loopback() {
+                            HEOS_NATIVE_QUEUE_TIMEOUT_LOOPBACK
+                        } else {
+                            HEOS_NATIVE_QUEUE_TIMEOUT_HARDWARE
+                        };
+                        {
+                            let _cli_guard = self.cli_command_lock.lock().await;
+                            play_heos_native_soundcloud_track(
+                                device_ip,
+                                active.endpoint.cli_port,
+                                cli_pid,
+                                sc_sid,
+                                &track_clone.track_id,
+                                queue_timeout,
+                            )
+                            .await?;
+                        }
+                        if position_ms > 0 {
+                            let _ = avt_seek_rel_time(
+                                &self.client,
+                                &active.endpoint.avt_control_url,
+                                position_ms,
+                            )
+                            .await;
+                        }
+                        let new_poller = self.spawn_poller(PollerParams {
+                            endpoint: active.endpoint.clone(),
+                            expected_uri: active.expected_uri.clone(),
+                            track_id: track_clone.track_id,
+                            locator_id: locator_clone,
+                            track_dur_ms,
+                            rel_time_anchor_ms: 0,
+                            progress_origin_ms: position_ms,
+                        });
+                        active.poller.abort();
+                        active.poller = new_poller;
+                    }
+                }
+                HeosSessionSource::LocalFlac {
+                    session,
+                    local_http_port,
+                    capability_token,
+                } => {
+                    let session_arc = Arc::clone(session);
+                    let port_val = *local_http_port;
+                    let token_val = capability_token.clone();
 
-                if !rel_ok {
-                    let new_url = self
-                        .start_transport_at(
-                            &active.endpoint,
-                            &active.session,
-                            active.local_http_port,
-                            &active.capability_token,
-                            position_ms,
+                    let _ = session_arc.prewarm_pcm_at(position_ms).await;
+
+                    if active.paused_via_stop {
+                        active.paused_position_ms = position_ms;
+                    } else {
+                        let window_dur_ms = compute_flac_stream_plan(
+                            &session_arc.track,
+                            track_dur_ms,
+                            active.anchor_start_ms,
                         )
-                        .await?;
-                    let new_poller = self.spawn_poller(PollerParams {
-                        endpoint: active.endpoint.clone(),
-                        expected_stream_url: new_url.clone(),
-                        track_id: active.session.track.track_id.clone(),
-                        locator_id: active.session.locator_id(),
-                        track_dur_ms,
-                        anchor_start_ms: position_ms,
-                    });
-                    active.poller.abort();
-                    active.poller = new_poller;
-                    active.anchor_start_ms = position_ms;
-                    active.expected_stream_url = new_url;
-                    active.paused_via_stop = false;
+                        .window_duration_ms;
+                        let can_rel_seek = position_ms >= active.anchor_start_ms
+                            && (position_ms - active.anchor_start_ms) < window_dur_ms;
+
+                        let rel_ok = if can_rel_seek {
+                            avt_seek_rel_time(
+                                &self.client,
+                                &active.endpoint.avt_control_url,
+                                position_ms - active.anchor_start_ms,
+                            )
+                            .await
+                            .is_ok()
+                        } else {
+                            false
+                        };
+
+                        if !rel_ok {
+                            let new_url = self
+                                .start_transport_at(
+                                    &active.endpoint,
+                                    &session_arc,
+                                    port_val,
+                                    &token_val,
+                                    position_ms,
+                                )
+                                .await?;
+                            let expected_uri = ExpectedTrackUri::Exact(new_url);
+                            let new_poller = self.spawn_poller(PollerParams {
+                                endpoint: active.endpoint.clone(),
+                                expected_uri: expected_uri.clone(),
+                                track_id: session_arc.track.track_id.clone(),
+                                locator_id: session_arc.locator_id(),
+                                track_dur_ms,
+                                rel_time_anchor_ms: position_ms,
+                                progress_origin_ms: position_ms,
+                            });
+                            active.poller.abort();
+                            active.poller = new_poller;
+                            active.anchor_start_ms = position_ms;
+                            active.expected_uri = expected_uri;
+                            active.paused_via_stop = false;
+                        }
+                    }
                 }
             }
             drop(guard);

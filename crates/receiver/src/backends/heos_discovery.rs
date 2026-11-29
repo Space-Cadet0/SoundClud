@@ -1,3 +1,4 @@
+use crate::backends::heos_mcu::resolve_heos_soundcloud_source_sid;
 use crate::backends::heos_soap::{extract_xml_tag_text, get_device_power_state};
 use crate::protocol::{
     OutputCapabilities, OutputDevice, OutputDeviceKind, OutputTransport, StandbyState,
@@ -33,12 +34,15 @@ pub struct HeosDiscoveredEndpoint {
     pub avt_control_url: String,
     pub cli_port: u16,
     pub heos_pid: Option<i64>,
+    pub native_soundcloud_available: bool,
     pub standby_state: StandbyState,
 }
 
 impl HeosDiscoveredEndpoint {
     #[must_use]
     pub fn to_output_device(&self) -> OutputDevice {
+        let mut capabilities = OutputCapabilities::for_heos();
+        capabilities.supports_native_drm_handoff = self.native_soundcloud_available;
         OutputDevice {
             id: self.output_id.clone(),
             kind: OutputDeviceKind::HeosUpnp,
@@ -48,7 +52,7 @@ impl HeosDiscoveredEndpoint {
             is_recommended_default: false,
             is_available: true,
             standby_state: Some(self.standby_state),
-            capabilities: OutputCapabilities::for_heos(),
+            capabilities,
         }
     }
 }
@@ -145,6 +149,7 @@ pub fn parse_upnp_description_xml(
         avt_control_url,
         cli_port,
         heos_pid: None,
+        native_soundcloud_available: false,
         standby_state: StandbyState::Unknown,
     })
 }
@@ -321,14 +326,25 @@ pub async fn discover_heos_endpoints(
             continue;
         };
 
-        if let Some(cli_info) = query_heos_cli_player_info(endpoint.ip, endpoint.cli_port).await {
-            if let Some(name) = cli_info.name {
-                endpoint.friendly_name = name;
+        if endpoint.cli_port > 0 {
+            let (cli_info, sc_sid_res) = tokio::join!(
+                query_heos_cli_player_info(endpoint.ip, endpoint.cli_port),
+                resolve_heos_soundcloud_source_sid(
+                    endpoint.ip,
+                    endpoint.cli_port,
+                    Duration::from_millis(450),
+                ),
+            );
+            if let Some(info) = cli_info {
+                if let Some(name) = info.name {
+                    endpoint.friendly_name = name;
+                }
+                if endpoint.model_name.is_none() {
+                    endpoint.model_name = info.model;
+                }
+                endpoint.heos_pid = info.pid;
             }
-            if endpoint.model_name.is_none() {
-                endpoint.model_name = cli_info.model;
-            }
-            endpoint.heos_pid = cli_info.pid;
+            endpoint.native_soundcloud_available = sc_sid_res.is_ok();
         }
 
         if let Some(act_url) = &endpoint.act_control_url {

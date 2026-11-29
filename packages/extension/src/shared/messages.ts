@@ -10,6 +10,7 @@ import type {
   RefreshLocatorReason,
   StopReason,
   StreamLocatorPayload,
+  TrackMetadata,
 } from '@soundclud/protocol';
 
 export type ReceiverConnectionState =
@@ -90,6 +91,14 @@ export type MainToIsolatedMessage =
       readonly locator: StreamLocatorPayload;
     }
   | {
+      readonly type: 'request_load_drm_track';
+      readonly commandSeq: number;
+      readonly locatorId: string;
+      readonly track: TrackMetadata;
+      readonly accountTier: AccountTier;
+      readonly startPositionMs: number;
+    }
+  | {
       readonly type: 'request_set_paused';
       readonly commandSeq: number;
       readonly paused: boolean;
@@ -144,6 +153,13 @@ export type IsolatedToMainMessage =
       readonly type: 'track_ended';
       readonly trackId: string;
       readonly locatorId: string;
+    }
+  | {
+      readonly type: 'drm_fallback_required';
+      readonly trackId: string;
+      readonly locatorId: string;
+      readonly reason: string;
+      readonly commandSeq?: number | undefined;
     }
   | {
       readonly type: 'refresh_locator_request';
