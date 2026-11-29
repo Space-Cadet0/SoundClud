@@ -238,6 +238,12 @@ function bootstrapMainWorld(): void {
       getNativePaused(el) {
         return nativeBridgeProxy?.getNativePaused(el) ?? true;
       },
+      releaseMediaSourceForLocalFallback(el) {
+        return nativeBridgeProxy?.releaseMediaSourceForLocalFallback?.(el) ?? false;
+      },
+      discardMseReplayBuffers() {
+        nativeBridgeProxy?.discardMseReplayBuffers?.();
+      },
     },
     resolveDomTrackHint: () => querySoundCloudPlayerTitleHint(defaultDomCache),
   });

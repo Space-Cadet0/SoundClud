@@ -89,7 +89,7 @@ jobs:
             scripts/build-macos-dmg.sh
           TMP_APP_VERIFY="$(mktemp -d)"
           trap 'rm -rf "${TMP_APP_VERIFY}"' EXIT
-          sed 's/{{VERSION}}/0.1.2/g' packaging/macos-app/Info.plist.tmpl > "${TMP_APP_VERIFY}/Info.plist"
+          sed 's/{{VERSION}}/0.1.3/g' packaging/macos-app/Info.plist.tmpl > "${TMP_APP_VERIFY}/Info.plist"
           plutil -lint -s "${TMP_APP_VERIFY}/Info.plist"
           plutil -lint -s packaging/macos-app/Info.plist.tmpl
           plutil -lint -s packaging/launchd/io.soundclud.receiver.plist.tmpl

@@ -626,8 +626,24 @@ pub async fn resolve_heos_soundcloud_source_sid(
     }
 }
 
+fn heos_msg_matches_pid(msg: &str, pid: i64) -> bool {
+    let pid_str = pid.to_string();
+    let mut saw_pid = false;
+    for (k, v) in parse_cli_message_kv(msg) {
+        if k == "pid" {
+            saw_pid = true;
+            if v == pid_str {
+                return true;
+            }
+        }
+    }
+    !saw_pid
+}
+
 /// Launches a SoundCloud track directly on the HEOS amplifier's built-in SoundCloud engine
-/// (`heos://browse/add_to_queue?pid=<pid>&sid=<sid>&mid=soundcloud:tracks:<track_id>&aid=1`).
+/// using `aid=4` (Replace and Play) so stale tracks in the HEOS queue are cleared and cannot
+/// auto-advance on playback error, then confirms playback startup via HEOS CLI change events
+/// (failing fast on `event/player_playback_error` so the caller can fall back locally).
 pub async fn play_heos_native_soundcloud_track(
     ip: IpAddr,
     cli_port: u16,
@@ -656,27 +672,89 @@ pub async fn play_heos_native_soundcloud_track(
         .map_err(|e| format!("Failed connecting to HEOS CLI: {e}"))?;
 
     let (read_half, mut write_half) = stream.into_split();
-    let cmd = format!(
-        "heos://browse/add_to_queue?pid={pid}&sid={sid}&mid=soundcloud:tracks:{trimmed}&aid=1\r\n"
+    let register_cmd = "heos://system/register_for_change_events?enable=on\r\n";
+    let queue_cmd = format!(
+        "heos://browse/add_to_queue?pid={pid}&sid={sid}&mid=soundcloud:tracks:{trimmed}&aid=4\r\n"
     );
     write_half
-        .write_all(cmd.as_bytes())
+        .write_all(register_cmd.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing register_for_change_events to HEOS CLI: {e}"))?;
+    write_half
+        .write_all(queue_cmd.as_bytes())
         .await
         .map_err(|e| format!("Failed writing browse/add_to_queue to HEOS CLI: {e}"))?;
+    let _ = write_half.flush().await;
 
     let mut lines = BufReader::new(read_half).lines();
-    let deadline = tokio::time::Instant::now() + max_wait;
+    let overall_deadline = tokio::time::Instant::now() + max_wait;
+    let confirm_budget = if ip.is_loopback() {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(4_500)
+    };
+    let mut events_registered = false;
+    let mut add_to_queue_confirmed = false;
+    let mut playback_confirmed = false;
+    let mut confirm_deadline: Option<tokio::time::Instant> = None;
+    let mut queried_play_state = false;
+
     loop {
         let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err("Timed out awaiting HEOS browse/add_to_queue completion".to_string());
+        if now >= overall_deadline {
+            let stop_cmd = format!("heos://player/set_play_state?pid={pid}&state=stop\r\n");
+            let _ = write_half.write_all(stop_cmd.as_bytes()).await;
+            return Err(format!(
+                "Timed out awaiting HEOS SoundCloud playback confirmation for track '{trimmed}'"
+            ));
         }
-        let line_opt = tokio::time::timeout(deadline - now, lines.next_line())
-            .await
-            .map_err(|_| "Timed out awaiting HEOS browse/add_to_queue response".to_string())?
-            .map_err(|e| format!("HEOS CLI read error: {e}"))?;
+
+        let active_deadline = if let Some(cd) = confirm_deadline {
+            cd.min(overall_deadline)
+        } else {
+            overall_deadline
+        };
+
+        let wait_dur = active_deadline.saturating_duration_since(now);
+        let line_res = if wait_dur.is_zero() {
+            Err(())
+        } else {
+            tokio::time::timeout(wait_dur, lines.next_line())
+                .await
+                .map_err(|_| ())
+        };
+
+        let line_opt = match line_res {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(e)) => return Err(format!("HEOS CLI read error: {e}")),
+            Err(()) => {
+                if add_to_queue_confirmed && events_registered && !queried_play_state {
+                    queried_play_state = true;
+                    let query_cmd = format!("heos://player/get_play_state?pid={pid}\r\n");
+                    if write_half.write_all(query_cmd.as_bytes()).await.is_ok() {
+                        let _ = write_half.flush().await;
+                        confirm_deadline = Some(
+                            (tokio::time::Instant::now() + Duration::from_millis(600))
+                                .min(overall_deadline),
+                        );
+                        continue;
+                    }
+                }
+                let stop_cmd = format!("heos://player/set_play_state?pid={pid}&state=stop\r\n");
+                let _ = write_half.write_all(stop_cmd.as_bytes()).await;
+                return Err(format!(
+                    "HEOS SoundCloud did not start playback for track '{trimmed}'"
+                ));
+            }
+        };
+
         let Some(line) = line_opt else {
-            return Err("HEOS CLI closed socket before confirming browse/add_to_queue".to_string());
+            if add_to_queue_confirmed && !events_registered {
+                return Ok(());
+            }
+            return Err(
+                "HEOS CLI closed socket before confirming native SoundCloud playback".to_string(),
+            );
         };
         let Ok(parsed) = serde_json::from_str::<CliPlayersEnvelope>(&line) else {
             continue;
@@ -684,18 +762,93 @@ pub async fn play_heos_native_soundcloud_track(
         let Some(meta) = parsed.heos else {
             continue;
         };
+        let cmd_lower = meta
+            .command
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
         let msg = meta.message.unwrap_or_default();
-        if msg.to_ascii_lowercase().contains("command under process") {
-            continue;
-        }
         let ok_res = meta
             .result
             .as_deref()
             .is_some_and(|r| r.eq_ignore_ascii_case("success"));
-        if ok_res && !msg.contains("eid=") {
-            return Ok(());
+
+        match cmd_lower.as_str() {
+            "system/register_for_change_events" => {
+                if ok_res {
+                    events_registered = true;
+                }
+            }
+            "browse/add_to_queue" => {
+                if msg.to_ascii_lowercase().contains("command under process") {
+                    continue;
+                }
+                if !ok_res || msg.contains("eid=") {
+                    return Err(format!("HEOS SoundCloud rejected track '{trimmed}': {msg}"));
+                }
+                add_to_queue_confirmed = true;
+                if !events_registered || playback_confirmed {
+                    return Ok(());
+                }
+                confirm_deadline =
+                    Some((tokio::time::Instant::now() + confirm_budget).min(overall_deadline));
+            }
+            "event/player_playback_error" => {
+                if heos_msg_matches_pid(&msg, pid) {
+                    let err_detail = parse_cli_message_kv(&msg)
+                        .into_iter()
+                        .find(|(k, _)| *k == "error")
+                        .map(|(_, v)| v)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&msg)
+                        .to_string();
+                    let stop_cmd = format!("heos://player/set_play_state?pid={pid}&state=stop\r\n");
+                    let _ = write_half.write_all(stop_cmd.as_bytes()).await;
+                    return Err(format!(
+                        "HEOS SoundCloud playback error for track '{trimmed}': {err_detail}"
+                    ));
+                }
+            }
+            "event/player_state_changed" => {
+                if heos_msg_matches_pid(&msg, pid) {
+                    let is_play = parse_cli_message_kv(&msg)
+                        .into_iter()
+                        .any(|(k, v)| k == "state" && v.eq_ignore_ascii_case("play"));
+                    if is_play {
+                        playback_confirmed = true;
+                        if add_to_queue_confirmed {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            "event/player_now_playing_progress" => {
+                if heos_msg_matches_pid(&msg, pid) {
+                    playback_confirmed = true;
+                    if add_to_queue_confirmed {
+                        return Ok(());
+                    }
+                }
+            }
+            "player/get_play_state" if queried_play_state && heos_msg_matches_pid(&msg, pid) => {
+                let state_val = parse_cli_message_kv(&msg)
+                    .into_iter()
+                    .find(|(k, _)| *k == "state")
+                    .map(|(_, v)| v)
+                    .unwrap_or_default()
+                    .to_string();
+                if state_val.eq_ignore_ascii_case("play") {
+                    return Ok(());
+                }
+                let stop_cmd = format!("heos://player/set_play_state?pid={pid}&state=stop\r\n");
+                let _ = write_half.write_all(stop_cmd.as_bytes()).await;
+                return Err(format!(
+                    "HEOS SoundCloud failed to start playback for track '{trimmed}' (state={state_val})"
+                ));
+            }
+            _ => {}
         }
-        return Err(format!("HEOS SoundCloud rejected track '{trimmed}': {msg}"));
     }
 }
 

@@ -46,6 +46,10 @@ export interface NativeMediaBridge {
   readonly setNativeCurrentTimeSeconds?:
     | ((element: EventTarget, seconds: number) => void)
     | undefined;
+  readonly releaseMediaSourceForLocalFallback?:
+    | ((element: EventTarget) => boolean)
+    | undefined;
+  readonly discardMseReplayBuffers?: (() => void) | undefined;
 }
 
 export interface MaestroVirtualizerOptions {
@@ -71,6 +75,8 @@ export const VIRTUALIZER_TIMING = {
   MINOR_BACKWARD_JITTER_MS: 1_200,
   MAX_SOFT_DRIFT_MS: 2_500,
   PENDING_STREAM_DOM_POLL_MS: 60,
+  PENDING_STREAM_DOM_MAX_ATTEMPTS: 25,
+  PENDING_STREAM_SAME_TRACK_FALLBACK_ATTEMPT: 5,
 } as const;
 
 type CandidateTrackOutcome =
@@ -129,10 +135,12 @@ export class MaestroVirtualizerController {
   private readonly readPerfNowMs: () => number;
   private readonly seekDebouncer: SeekDebouncer;
   private readonly unsubscribeCatalog: () => void;
+  private readonly unsubscribeCatalogUpdated: () => void;
 
   private handoffEnabled = false;
   private mode: VirtualizerMode = 'disabled';
   private activeOutputSupportsNativeDrm = false;
+  private pendingNativeDrmProbe = false;
   private readonly rejectedNativeDrmTrackIds = new Set<string>();
   private commandSeqCounter = 0;
   private latestTransportCommandSeq = 0;
@@ -253,6 +261,12 @@ export class MaestroVirtualizerController {
         }
       },
     );
+
+    this.unsubscribeCatalogUpdated = this.catalog.onCatalogUpdated(() => {
+      if (this.pendingPlayAwaitingStream && this.handoffEnabled) {
+        this.tryResolvePendingStreamFromDom(false);
+      }
+    });
   }
 
   public getMode(): VirtualizerMode {
@@ -294,6 +308,21 @@ export class MaestroVirtualizerController {
 
   public shouldVirtualizeSourceBuffer(): boolean {
     return this.handoffEnabled && this.mode === 'remote';
+  }
+
+  public shouldCaptureMseReplayChunks(): boolean {
+    return (
+      this.handoffEnabled &&
+      this.mode === 'remote' &&
+      this.activeOutputSupportsNativeDrm &&
+      (this.pendingNativeDrmProbe ||
+        this.pendingPlayAwaitingStream ||
+        this.mediaElementAwaitingFreshTrack)
+    );
+  }
+
+  private isStaleNonPrimaryElement(element: EventTarget): boolean {
+    return this.primaryMediaElement !== null && element !== this.primaryMediaElement;
   }
 
   public handleIsolatedMessage(message: IsolatedToMainMessage): void {
@@ -344,8 +373,14 @@ export class MaestroVirtualizerController {
     if (isKeepaliveAudioElement(element)) {
       return;
     }
+    const trimmedSrc = typeof nextSrc === 'string' ? nextSrc.trim() : '';
+    // Ignore teardown (`src = ''` / `removeAttribute('src')`) on a previous track's
+    // detached `<audio>` element after SoundCloud has already switched to a new element.
+    if (this.isStaleNonPrimaryElement(element) && trimmedSrc.length === 0) {
+      return;
+    }
     this.primaryMediaElement = element;
-    this.latestMediaElementSrc = typeof nextSrc === 'string' ? nextSrc.trim() : '';
+    this.latestMediaElementSrc = trimmedSrc;
     if (!this.handoffEnabled) {
       return;
     }
@@ -354,6 +389,10 @@ export class MaestroVirtualizerController {
 
   public interceptMediaElementLoad(element: EventTarget): void {
     if (isKeepaliveAudioElement(element)) {
+      return;
+    }
+    // Ignore teardown `oldAudio.load()` calls on a previous track's `<audio>` element.
+    if (this.isStaleNonPrimaryElement(element)) {
       return;
     }
     this.primaryMediaElement = element;
@@ -371,6 +410,8 @@ export class MaestroVirtualizerController {
 
     if (!enabled) {
       this.mode = 'disabled';
+      this.pendingNativeDrmProbe = false;
+      this.nativeBridge?.discardMseReplayBuffers?.();
       this.seekDebouncer.reset();
       this.clearPendingSeekEventTimer();
       this.clearPendingStreamState();
@@ -571,6 +612,11 @@ export class MaestroVirtualizerController {
     if (!this.isElementVirtualized(element)) {
       return false;
     }
+    // Ignore teardown `oldAudio.pause()` from a previous track after SoundCloud has
+    // already transitioned `primaryMediaElement` to the new track's `<audio>` element.
+    if (this.isStaleNonPrimaryElement(element)) {
+      return true;
+    }
     this.primaryMediaElement = element;
     if (!this.virtualPaused) {
       const frozenMs = this.getCurrentTimeSeconds() * 1000;
@@ -639,6 +685,9 @@ export class MaestroVirtualizerController {
   public interceptSeekSeconds(element: EventTarget, targetSeconds: number): boolean {
     if (!this.isElementVirtualized(element)) {
       return false;
+    }
+    if (this.isStaleNonPrimaryElement(element)) {
+      return true;
     }
     if (!Number.isFinite(targetSeconds)) {
       return true;
@@ -858,6 +907,10 @@ export class MaestroVirtualizerController {
     if (telemetry.phase === 'playing') {
       this.wakingKeepalive.settle();
       this.virtualPaused = false;
+      if (this.pendingNativeDrmProbe) {
+        this.pendingNativeDrmProbe = false;
+        this.nativeBridge?.discardMseReplayBuffers?.();
+      }
 
       if (remainingPinMs !== null) {
         this.anchorPositionMs = remainingPinMs;
@@ -933,6 +986,8 @@ export class MaestroVirtualizerController {
   }
 
   public handleSessionClaimed(): void {
+    this.pendingNativeDrmProbe = false;
+    this.nativeBridge?.discardMseReplayBuffers?.();
     this.virtualPaused = true;
     this.virtualSeeking = false;
     this.activeRemoteTrackId = null;
@@ -980,6 +1035,9 @@ export class MaestroVirtualizerController {
 
   public dispose(): void {
     this.unsubscribeCatalog();
+    this.unsubscribeCatalogUpdated();
+    this.pendingNativeDrmProbe = false;
+    this.nativeBridge?.discardMseReplayBuffers?.();
     this.seekDebouncer.reset();
     this.wakingKeepalive.reset();
     this.clearPendingSeekEventTimer();
@@ -995,6 +1053,8 @@ export class MaestroVirtualizerController {
     >,
     mediaSrc?: string,
   ): void {
+    this.pendingNativeDrmProbe = false;
+    this.nativeBridge?.discardMseReplayBuffers?.();
     this.seekDebouncer.reset();
     this.activeRemoteTrackId = resolution.track.trackId;
     this.activeRemoteTrackPermalink =
@@ -1022,6 +1082,7 @@ export class MaestroVirtualizerController {
     drm: ReturnType<SoundCloudTrackCatalog['buildDrmHandoffDescriptor']>,
     mediaSrc?: string,
   ): void {
+    this.pendingNativeDrmProbe = true;
     this.seekDebouncer.reset();
     this.activeRemoteTrackId = drm.track.trackId;
     this.activeRemoteTrackPermalink =
@@ -1113,6 +1174,7 @@ export class MaestroVirtualizerController {
     ) {
       return;
     }
+    this.pendingNativeDrmProbe = false;
     if (this.rejectedNativeDrmTrackIds.size >= 32) {
       const oldest = this.rejectedNativeDrmTrackIds.values().next().value;
       if (typeof oldest === 'string') {
@@ -1131,6 +1193,9 @@ export class MaestroVirtualizerController {
       this.activeLocatorId = null;
       this.stopTimeupdateLoop();
       this.keepalive?.stopAll();
+      if (this.primaryMediaElement !== null) {
+        this.nativeBridge?.releaseMediaSourceForLocalFallback?.(this.primaryMediaElement);
+      }
       this.sendToIsolated({
         type: 'drm_local_fallback_active',
         trackId,
@@ -1148,6 +1213,7 @@ export class MaestroVirtualizerController {
     suppressStopCommand = false,
   ): void {
     const hadRemoteSession = this.activeRemoteTrackId !== null;
+    this.pendingNativeDrmProbe = false;
     this.mode = 'drm_local_fallback';
     this.activeRemoteTrackId = null;
     this.activeRemoteTrackPermalink = null;
@@ -1160,6 +1226,9 @@ export class MaestroVirtualizerController {
     this.clearPendingStreamState();
     this.stopTimeupdateLoop();
     this.keepalive?.stopAll();
+    if (this.primaryMediaElement !== null) {
+      this.nativeBridge?.releaseMediaSourceForLocalFallback?.(this.primaryMediaElement);
+    }
 
     if (hadRemoteSession && !suppressStopCommand) {
       this.emitTransportCommand({
@@ -1376,7 +1445,46 @@ export class MaestroVirtualizerController {
     this.virtualSeeking = false;
   }
 
-  private schedulePendingStreamDomCheck(): void {
+  private tryResolvePendingStreamFromDom(allowSameTrackFallback: boolean): boolean {
+    if (!this.pendingPlayAwaitingStream || !this.handoffEnabled) {
+      return false;
+    }
+    const freshStreamObserved =
+      this.catalog.getStreamObservationSeq() > this.activeTrackStreamObservationSeq;
+    if (freshStreamObserved) {
+      const freshPlaylistTrack =
+        this.catalog.getLastFetchedPlaylistSeq() > this.activeTrackStreamObservationSeq
+          ? this.catalog.getLastFetchedPlaylistTrack()
+          : undefined;
+      const freshTrack = freshPlaylistTrack ?? this.catalog.getExplicitlyResolvedTrack();
+      if (
+        freshTrack !== undefined &&
+        (freshTrack.trackId !== this.activeRemoteTrackId || allowSameTrackFallback)
+      ) {
+        this.commitPendingStreamTrack(freshTrack);
+        return true;
+      }
+    }
+
+    const hint = this.resolveDomTrackHint?.();
+    const matched =
+      (hint?.trackId !== undefined ? this.catalog.findTrackById(hint.trackId) : undefined) ??
+      (hint?.permalinkOrPath !== undefined
+        ? this.catalog.findTrackByPermalink(hint.permalinkOrPath)
+        : undefined) ??
+      (hint?.title !== undefined ? this.catalog.findTrackByTitle(hint.title) : undefined);
+
+    if (
+      matched !== undefined &&
+      (matched.trackId !== this.activeRemoteTrackId || allowSameTrackFallback)
+    ) {
+      this.commitPendingStreamTrack(matched);
+      return true;
+    }
+    return false;
+  }
+
+  private schedulePendingStreamDomCheck(attempt = 1): void {
     if (this.pendingDomPollTimerId !== null) {
       clearTimeout(this.pendingDomPollTimerId);
     }
@@ -1385,15 +1493,13 @@ export class MaestroVirtualizerController {
       if (!this.pendingPlayAwaitingStream || !this.handoffEnabled) {
         return;
       }
-      const hint = this.resolveDomTrackHint?.();
-      const matched =
-        (hint?.trackId !== undefined ? this.catalog.findTrackById(hint.trackId) : undefined) ??
-        (hint?.permalinkOrPath !== undefined
-          ? this.catalog.findTrackByPermalink(hint.permalinkOrPath)
-          : undefined) ??
-        (hint?.title !== undefined ? this.catalog.findTrackByTitle(hint.title) : undefined);
-      if (matched !== undefined && matched.trackId !== this.activeRemoteTrackId) {
-        this.commitPendingStreamTrack(matched);
+      const allowSameTrack =
+        attempt >= VIRTUALIZER_TIMING.PENDING_STREAM_SAME_TRACK_FALLBACK_ATTEMPT;
+      if (this.tryResolvePendingStreamFromDom(allowSameTrack)) {
+        return;
+      }
+      if (attempt < VIRTUALIZER_TIMING.PENDING_STREAM_DOM_MAX_ATTEMPTS) {
+        this.schedulePendingStreamDomCheck(attempt + 1);
       }
     }, VIRTUALIZER_TIMING.PENDING_STREAM_DOM_POLL_MS);
   }

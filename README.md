@@ -68,10 +68,10 @@ SoundClud/
 
 ## Quick Start
 
-### Zero-Terminal macOS GUI Install (`SoundClud-v0.1.2-macOS-Universal.dmg`)
+### Zero-Terminal macOS GUI Install (`SoundClud-v0.1.3-macOS-Universal.dmg`)
 Works natively on **both** Apple Silicon (`M1`–`M4`) and Intel (`x86_64`, **macOS 12 Monterey+**, including the 2014 Intel Mac Mini) with **zero Terminal, zero `sudo`, and zero Homebrew**:
 
-1. Open **`SoundClud-v0.1.2-macOS-Universal.dmg`** (from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) or built locally via `npm run package:macos-dmg`) and drag **`SoundClud.app`** into **`Applications`**.
+1. Open **`SoundClud-v0.1.3-macOS-Universal.dmg`** (from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) or built locally via `npm run package:macos-dmg`) and drag **`SoundClud.app`** into **`Applications`**.
 2. Launch **`SoundClud.app`**, select **Direct HEOS Network Mode** (laptop/desktop -> Denon/Marantz HEOS) or **Optical TOSLINK + HEOS Server Mode** (headless Mac Mini -> Optical S/PDIF), and click **`Install & Start Receiver`**.
 3. Under **Step 2 — Browser Extension Setup** inside `SoundClud.app`, click **`Copy "chrome://extensions" & Open Browser`** and **`Show Extension Folder in Finder`**, enable **Developer mode** in `chrome://extensions`, and drag **`SoundClud Chrome Extension`** onto the tab.
 4. Open `https://soundcloud.com` and select your **HEOS Amplifier** or **Optical Out** from the player-bar cast pill.

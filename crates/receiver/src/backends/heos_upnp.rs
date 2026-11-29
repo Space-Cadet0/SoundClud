@@ -118,11 +118,11 @@ pub const HEOS_STEADY_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 /// Default interval for anti-auto-standby Host-MCU ping and HEOS CLI heartbeat.
 pub const HEOS_DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Deadlines for querying `browse/get_music_sources` and `browse/add_to_queue` on HEOS CLI.
+/// Deadlines for querying `browse/get_music_sources` and `browse/add_to_queue` + play confirm on HEOS CLI.
 pub const HEOS_NATIVE_SOURCE_TIMEOUT_LOOPBACK: Duration = Duration::from_millis(800);
 pub const HEOS_NATIVE_SOURCE_TIMEOUT_HARDWARE: Duration = Duration::from_millis(2_500);
-pub const HEOS_NATIVE_QUEUE_TIMEOUT_LOOPBACK: Duration = Duration::from_millis(1_500);
-pub const HEOS_NATIVE_QUEUE_TIMEOUT_HARDWARE: Duration = Duration::from_millis(6_000);
+pub const HEOS_NATIVE_QUEUE_TIMEOUT_LOOPBACK: Duration = Duration::from_millis(2_000);
+pub const HEOS_NATIVE_QUEUE_TIMEOUT_HARDWARE: Duration = Duration::from_millis(8_500);
 
 #[derive(Debug, Clone)]
 pub struct HeosNativeDrmLoadRequest {
@@ -942,9 +942,7 @@ impl HeosUpnpBackend {
 
         if let Some(prev) = self.active.lock().await.take() {
             prev.poller.abort();
-            if prev.endpoint.output_id != endpoint.output_id {
-                let _ = avt_stop(&self.client, &prev.endpoint.avt_control_url).await;
-            }
+            let _ = avt_stop(&self.client, &prev.endpoint.avt_control_url).await;
         }
 
         let track_dur_ms = req.track.duration_ms;
@@ -1035,9 +1033,23 @@ impl HeosUpnpBackend {
             )
             .await
             {
+                tracing::warn!(
+                    output_id = %endpoint.output_id,
+                    track_id = %req.track.track_id,
+                    reason = %e,
+                    "HEOS native SoundCloud DRM handoff rejected; triggering local fallback"
+                );
+                let _ = avt_stop(&self.client, &endpoint.avt_control_url).await;
                 reset_to_idle();
                 return Err(e);
             }
+            tracing::info!(
+                output_id = %endpoint.output_id,
+                track_id = %req.track.track_id,
+                sid = resolved_sid,
+                start_ms = req.start_position_ms,
+                "started HEOS native SoundCloud DRM transport"
+            );
             resolved_sid
         };
 

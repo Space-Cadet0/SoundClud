@@ -17,6 +17,7 @@ export interface MseVirtualizerHost {
   shouldVirtualizeSourceBuffer(): boolean;
   getBufferedTimeRanges(): TimeRanges;
   getDurationSeconds(fallbackSeconds: number): number;
+  readonly shouldCaptureReplayableChunks?: (() => boolean) | undefined;
 }
 
 interface VirtualMediaSourceState {
@@ -31,14 +32,38 @@ interface VirtualSourceBufferState {
   appendWindowEnd: number;
   mode: AppendMode;
   opGeneration: number;
+  replayChunks: Uint8Array<ArrayBuffer>[];
+  replayBytes: number;
+  replayOverflowed: boolean;
 }
 
 const PATCHED_MSE_FLAG = '__soundcludMsePatchedV1' as const;
 const MAX_TRACKED_OBJECT_URLS = 64;
+const MAX_REPLAY_CHUNKS_PER_BUFFER = 16;
+const MAX_REPLAY_BYTES_PER_BUFFER = 4 * 1024 * 1024;
+
+function cloneBufferSourceBytes(data: BufferSource): Uint8Array<ArrayBuffer> | null {
+  try {
+    if (data instanceof ArrayBuffer) {
+      return new Uint8Array(data.slice(0));
+    }
+    if (ArrayBuffer.isView(data)) {
+      const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const copy = new Uint8Array(new ArrayBuffer(view.byteLength));
+      copy.set(view);
+      return copy;
+    }
+  } catch {
+    // Ignore detached or non-cloneable buffers.
+  }
+  return null;
+}
 
 export interface MseVirtualizerRegistry {
   resolveMediaSourceForBlobUrl(blobUrl: string): MediaSource | undefined;
   bindElementMediaSource(element: EventTarget, blobUrl: string): MediaSource | undefined;
+  releaseElementForLocalFallback(element: EventTarget, fallbackBlobUrl?: string): boolean;
+  discardReplayBuffers(): void;
 }
 
 interface InstalledMseSingleton {
@@ -79,8 +104,17 @@ export function installMsePrototypeHooks(
   const mediaSourceByBlobUrl = sharedMediaSourceByBlobUrl;
   const elementMediaSources = new WeakMap<EventTarget, MediaSource>();
   const ownerMediaSourceByBuffer = new WeakMap<SourceBuffer, MediaSource>();
+  const sourceBuffersByMediaSource = new WeakMap<MediaSource, Set<SourceBuffer>>();
   const virtualMediaSources = new WeakMap<MediaSource, VirtualMediaSourceState>();
   const virtualSourceBuffers = new WeakMap<SourceBuffer, VirtualSourceBufferState>();
+  const activeNativeReplayQueues = new WeakMap<SourceBuffer, Uint8Array<ArrayBuffer>[]>();
+  const buffersWithReplayChunks = new Set<WeakRef<SourceBuffer>>();
+
+  let nativeOrigAppendBuffer: ((data: BufferSource) => void) | undefined;
+  let nativeMsDurationSet: ((value: number) => void) | undefined;
+  let nativeSbModeSet: ((value: AppendMode) => void) | undefined;
+  let nativeSbTimestampOffsetSet: ((value: number) => void) | undefined;
+  let nativeSbUpdatingGet: (() => boolean) | undefined;
 
   const ensureVirtualMediaSource = (ms: MediaSource): VirtualMediaSourceState => {
     let state = virtualMediaSources.get(ms);
@@ -104,6 +138,9 @@ export function installMsePrototypeHooks(
         appendWindowEnd: Number.POSITIVE_INFINITY,
         mode: 'segments',
         opGeneration: 0,
+        replayChunks: [],
+        replayBytes: 0,
+        replayOverflowed: false,
       };
       virtualSourceBuffers.set(sb, state);
     }
@@ -193,6 +230,7 @@ export function installMsePrototypeHooks(
     const origEndOfStream = msProto.endOfStream;
     const msDurationDesc = Object.getOwnPropertyDescriptor(msProto, 'duration');
     const msReadyStateDesc = Object.getOwnPropertyDescriptor(msProto, 'readyState');
+    nativeMsDurationSet = msDurationDesc?.set;
 
     msProto.addSourceBuffer = function patchedAddSourceBuffer(
       this: MediaSource,
@@ -200,6 +238,12 @@ export function installMsePrototypeHooks(
     ): SourceBuffer {
       const sb = origAddSourceBuffer.call(this, type);
       ownerMediaSourceByBuffer.set(sb, this);
+      let sbSet = sourceBuffersByMediaSource.get(this);
+      if (sbSet === undefined) {
+        sbSet = new Set<SourceBuffer>();
+        sourceBuffersByMediaSource.set(this, sbSet);
+      }
+      sbSet.add(sb);
       if (virtualMediaSources.has(this)) {
         ensureVirtualSourceBuffer(sb);
       }
@@ -303,6 +347,10 @@ export function installMsePrototypeHooks(
       'appendWindowEnd',
     );
     const sbModeDesc = Object.getOwnPropertyDescriptor(sbProto, 'mode');
+    nativeOrigAppendBuffer = origAppendBuffer;
+    nativeSbModeSet = sbModeDesc?.set;
+    nativeSbTimestampOffsetSet = sbTimestampOffsetDesc?.set;
+    nativeSbUpdatingGet = sbUpdatingDesc?.get;
 
     const scheduleVirtualBufferUpdate = (sb: SourceBuffer): void => {
       const state = ensureVirtualSourceBuffer(sb);
@@ -325,8 +373,34 @@ export function installMsePrototypeHooks(
       data: BufferSource,
     ): void {
       if (!shouldVirtualizeSb(this)) {
+        const replayQueue = activeNativeReplayQueues.get(this);
+        if (replayQueue !== undefined) {
+          const copy = cloneBufferSourceBytes(data);
+          if (copy !== null) {
+            replayQueue.push(copy);
+          }
+          return;
+        }
         origAppendBuffer.call(this, data);
         return;
+      }
+      const state = ensureVirtualSourceBuffer(this);
+      if (currentHost.shouldCaptureReplayableChunks?.() === true) {
+        if (!state.replayOverflowed && state.replayChunks.length < MAX_REPLAY_CHUNKS_PER_BUFFER) {
+          const copy = cloneBufferSourceBytes(data);
+          if (copy !== null && state.replayBytes + copy.byteLength <= MAX_REPLAY_BYTES_PER_BUFFER) {
+            state.replayChunks.push(copy);
+            state.replayBytes += copy.byteLength;
+            buffersWithReplayChunks.add(new WeakRef(this));
+          } else {
+            state.replayOverflowed = true;
+          }
+        } else {
+          state.replayOverflowed = true;
+        }
+      } else if (state.replayChunks.length > 0) {
+        state.replayChunks.length = 0;
+        state.replayBytes = 0;
       }
       scheduleVirtualBufferUpdate(this);
     };
@@ -509,6 +583,58 @@ export function installMsePrototypeHooks(
     }
   }
 
+  const discardReplayBuffers = (): void => {
+    for (const ref of buffersWithReplayChunks) {
+      const sb = ref.deref();
+      if (sb !== undefined) {
+        const state = virtualSourceBuffers.get(sb);
+        if (state !== undefined) {
+          state.replayChunks.length = 0;
+          state.replayBytes = 0;
+          state.replayOverflowed = false;
+        }
+      }
+    }
+    buffersWithReplayChunks.clear();
+  };
+
+  const pumpNativeReplayChunks = (
+    ms: MediaSource,
+    sb: SourceBuffer,
+    chunks: Uint8Array<ArrayBuffer>[],
+  ): void => {
+    if (nativeOrigAppendBuffer === undefined || chunks.length === 0) {
+      return;
+    }
+    activeNativeReplayQueues.set(sb, chunks);
+    const appendNative = nativeOrigAppendBuffer;
+    const feedNext = (): void => {
+      if (chunks.length === 0 || ms.readyState !== 'open') {
+        activeNativeReplayQueues.delete(sb);
+        return;
+      }
+      const isBusy = nativeSbUpdatingGet !== undefined ? Boolean(nativeSbUpdatingGet.call(sb)) : false;
+      if (isBusy) {
+        sb.addEventListener('updateend', feedNext, { once: true });
+        return;
+      }
+      const nextChunk = chunks.shift();
+      if (nextChunk === undefined) {
+        activeNativeReplayQueues.delete(sb);
+        return;
+      }
+      sb.addEventListener('updateend', feedNext, { once: true });
+      try {
+        appendNative.call(sb, nextChunk);
+      } catch {
+        // Stop replaying gracefully if the MediaSource closed or rejected the segment.
+        chunks.length = 0;
+        activeNativeReplayQueues.delete(sb);
+      }
+    };
+    feedNext();
+  };
+
   const registry: MseVirtualizerRegistry = {
     resolveMediaSourceForBlobUrl(blobUrl: string): MediaSource | undefined {
       const ref = mediaSourceByBlobUrl.get(blobUrl);
@@ -531,6 +657,65 @@ export function installMsePrototypeHooks(
       }
       return ms;
     },
+    releaseElementForLocalFallback(
+      element: EventTarget,
+      fallbackBlobUrl?: string,
+    ): boolean {
+      let ms = elementMediaSources.get(element);
+      if (ms === undefined && typeof fallbackBlobUrl === 'string' && fallbackBlobUrl.startsWith('blob:')) {
+        ms = this.resolveMediaSourceForBlobUrl(fallbackBlobUrl);
+      }
+      if (ms === undefined) {
+        return false;
+      }
+      const msState = virtualMediaSources.get(ms);
+      virtualMediaSources.delete(ms);
+
+      if (
+        msState !== undefined &&
+        Number.isFinite(msState.duration) &&
+        msState.duration > 0 &&
+        ms.readyState === 'open' &&
+        nativeMsDurationSet !== undefined
+      ) {
+        try {
+          nativeMsDurationSet.call(ms, msState.duration);
+        } catch {
+          // Ignore duration sync failure if MediaSource is not ready.
+        }
+      }
+
+      const sbSet = sourceBuffersByMediaSource.get(ms);
+      if (sbSet !== undefined) {
+        for (const sb of sbSet) {
+          const sbState = virtualSourceBuffers.get(sb);
+          virtualSourceBuffers.delete(sb);
+          if (sbState !== undefined) {
+            sbState.opGeneration += 1;
+            sbState.updating = false;
+            const chunks = sbState.replayChunks.splice(0);
+            sbState.replayBytes = 0;
+            sbState.replayOverflowed = false;
+            if (ms.readyState === 'open') {
+              try {
+                if (nativeSbModeSet !== undefined && sbState.mode !== 'segments') {
+                  nativeSbModeSet.call(sb, sbState.mode);
+                }
+                if (nativeSbTimestampOffsetSet !== undefined && sbState.timestampOffset !== 0) {
+                  nativeSbTimestampOffsetSet.call(sb, sbState.timestampOffset);
+                }
+              } catch {
+                // Ignore property restore failures on closed SourceBuffers.
+              }
+              pumpNativeReplayChunks(ms, sb, chunks);
+            }
+          }
+        }
+      }
+      discardReplayBuffers();
+      return true;
+    },
+    discardReplayBuffers,
   };
 
   installedMseSingleton = {

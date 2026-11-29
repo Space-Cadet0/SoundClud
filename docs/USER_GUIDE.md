@@ -11,10 +11,10 @@ Digital audio output in both modes is locked at **`0 dB` Bit-Perfect unity gain*
 
 ## Part 1 — Zero-Terminal macOS Installation (`.dmg` GUI App)
 
-A **single Universal 2 disk image (`SoundClud-v0.1.2-macOS-Universal.dmg`)** runs natively on **both** Apple Silicon Macs (`M1` / `M2` / `M3` / `M4`) **and** Intel Macs (`x86_64`, macOS 11 Big Sur / macOS 12 Monterey+, including the Late 2014 Intel Mac Mini) with **zero Terminal commands, zero `sudo`, and zero Homebrew**.
+A **single Universal 2 disk image (`SoundClud-v0.1.3-macOS-Universal.dmg`)** runs natively on **both** Apple Silicon Macs (`M1` / `M2` / `M3` / `M4`) **and** Intel Macs (`x86_64`, macOS 11 Big Sur / macOS 12 Monterey+, including the Late 2014 Intel Mac Mini) with **zero Terminal commands, zero `sudo`, and zero Homebrew**.
 
 ### Step 1: Open the Disk Image & Install `SoundClud.app`
-1. Download **`SoundClud-v0.1.2-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) (or open `dist/SoundClud-v0.1.2-macOS-Universal.dmg`).
+1. Download **`SoundClud-v0.1.3-macOS-Universal.dmg`** from [GitHub Releases](https://github.com/Space-Cadet0/SoundClud/releases) (or open `dist/SoundClud-v0.1.3-macOS-Universal.dmg`).
 2. Double-click the `.dmg` file and drag **`SoundClud.app`** onto the **`Applications`** folder shortcut.
    *(If you double-click `SoundClud.app` directly inside the disk image, it will offer a 1-click **Copy to Applications & Open** button automatically.)*
 3. Open **`SoundClud`** from **Applications** (or Spotlight / Launchpad).
@@ -106,7 +106,7 @@ For Linux (`x86_64` / `aarch64`, `systemd --user`) or headless SSH automation wi
 ```bash
 # Build native release receiver + macOS Universal DMG (on macOS)
 cargo build --release --bin soundclud-receiver
-npm run package:macos-dmg   # macOS only: outputs dist/SoundClud-v0.1.2-macOS-Universal.dmg
+npm run package:macos-dmg   # macOS only: outputs dist/SoundClud-v0.1.3-macOS-Universal.dmg
 
 # CLI install (add --heos-only for pure-Rust HEOS mode, or --keep-awake on headless macOS)
 ./packaging/install/install.sh --bin-source ./target/release/soundclud-receiver

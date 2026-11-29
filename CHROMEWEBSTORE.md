@@ -42,7 +42,7 @@ SoundClud is an independent open-source Hi-Fi audio companion project and is not
 SUPPORT
 Documentation, receiver installers, and issue tracker: https://github.com/Space-Cadet0/SoundClud/issues
 
-Version 0.1.2 — Adds automatic Denon/Marantz HEOS native playback for DRM-protected SoundCloud tracks (with full waveform scrubbing and automatic return to 0 dB Go+ HQ output), plus bidirectional HEOS hardware volume & mute controls.
+Version 0.1.3 — Hardens HEOS native DRM handoff and playlist track-switching: replaces the HEOS queue atomically (`aid=4`) so stale tracks never auto-advance, detects HEOS SoundCloud `player_playback_error` events for instant local Widevine fallback with MSE segment replay, guards against stale `<audio>` element teardown on track changes, and resolves lazy-loaded playlist tracks without stalling at 0:00.
 ```
 
 **Category** `[REQUIRED]`
@@ -177,6 +177,7 @@ Every permission in `packages/extension/manifest.json` is strictly scoped to Sou
 
 | Version | Date | Changes | Status |
 |---------|------|---------|--------|
-| `0.1.2` | 2026-11-29 | Automatic Denon/Marantz HEOS native SoundCloud playback handoff for Widevine DRM-protected tracks (with full waveform scrubbing, play/pause, OLED metadata, and automatic return to `0 dB` Go+ HQ FLAC on the next track, plus graceful local browser fallback when HEOS SoundCloud is unlinked). | Ready for Packaging |
+| `0.1.2` | 2026-11-29 | Automatic Denon/Marantz HEOS native SoundCloud playback handoff for Widevine DRM-protected tracks (with full waveform scrubbing, play/pause, OLED metadata, and automatic return to `0 dB` Go+ HQ FLAC on the next track, plus graceful local browser fallback when HEOS SoundCloud is unlinked). | Released |
+| `0.1.3` | 2026-11-29 | Atomic HEOS queue replacement (`aid=4`) to prevent stale queue auto-advance, live `event/player_playback_error` detection with automatic MSE chunk replay for instant local Widevine fallback on label-restricted tracks, stale `<audio>` teardown guards on track switches, and lazy-loaded playlist track resolution. | Ready for Packaging |
 | `0.1.1` | 2026-11-11 | Bidirectional Denon/Marantz HEOS hardware master volume & mute controls in Popup and player-bar Cast Pill, Marantz PM7000N OLED `"Sleep ▶ Off"` & elapsed-time progress fix, 75% HLS segment cache reduction, mDNS receiver IP failover, and 10-dimension codebase hardening. | Released |
 | `0.1.0` | 2026-10-25 | Initial Chromium MV3 release: zero-friction SoundCloud Go+ `aac_256k` HQ stream selection, `0 dB` Bit-Perfect `44.1 kHz / 24-bit` Optical TOSLINK (`LocalMpvBackend`) & Denon/Marantz HEOS Direct (`HeosUpnpBackend`) output picker, standby auto-wake, `DIDL-Lite` OLED metadata, dynamic waveform scrub debounce, hardware media-key keepalive, and automatic Widevine local playback fallback. | Released |

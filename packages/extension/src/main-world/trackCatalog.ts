@@ -288,6 +288,7 @@ export class SoundCloudTrackCatalog {
   private lastFetchedPlaylistSeq = 0;
   private locatorCounter = 0;
   private readonly resolveObservers = new Set<TrackResolveObserver>();
+  private readonly catalogUpdateObservers = new Set<() => void>();
   private readonly onHqTranscodingSeen: (() => void) | undefined;
 
   public constructor(options?: {
@@ -307,6 +308,13 @@ export class SoundCloudTrackCatalog {
     };
   }
 
+  public onCatalogUpdated(observer: () => void): () => void {
+    this.catalogUpdateObservers.add(observer);
+    return () => {
+      this.catalogUpdateObservers.delete(observer);
+    };
+  }
+
   public ingestPayload(payload: unknown, sourceUrl?: string): number {
     const nowMs = Date.now();
     const sourceSecret = extractSecretTokenFromUrl(sourceUrl);
@@ -320,6 +328,11 @@ export class SoundCloudTrackCatalog {
       payload['url'].trim().length > 0
     ) {
       this.recordResolvedStreamUrl(sourceUrl, payload['url'].trim());
+    }
+    if (indexedCount > 0) {
+      for (const observer of this.catalogUpdateObservers) {
+        observer();
+      }
     }
     return indexedCount;
   }

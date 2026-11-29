@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "soundclud-receiver"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aes",
  "axum",

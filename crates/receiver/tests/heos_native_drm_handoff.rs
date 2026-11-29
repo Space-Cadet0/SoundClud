@@ -28,6 +28,7 @@ struct MockNativeDrmHeosState {
     soundcloud_available: AtomicBool,
     soundcloud_sid: u32,
     reject_add_to_queue: AtomicBool,
+    emit_playback_error: AtomicBool,
     queued_commands: Mutex<Vec<String>>,
     transport_state: Mutex<String>,
     track_uri: Mutex<String>,
@@ -79,6 +80,7 @@ async fn executes_heos_native_drm_handoff_seek_pause_track_ended_and_flac_return
         // Non-9 dynamic sid proves zero hardcoded sid=9 assumptions!
         soundcloud_sid: 18,
         reject_add_to_queue: AtomicBool::new(false),
+        emit_playback_error: AtomicBool::new(false),
         queued_commands: Mutex::new(Vec::new()),
         transport_state: Mutex::new("STOPPED".to_string()),
         track_uri: Mutex::new(String::new()),
@@ -162,6 +164,15 @@ async fn executes_heos_native_drm_handoff_seek_pause_track_ended_and_flac_return
                         let _ = wh
                             .write_all(format!("{under_proc}\r\n{final_msg}\r\n").as_bytes())
                             .await;
+                    } else if trimmed.starts_with("heos://system/register_for_change_events") {
+                        let resp = json!({
+                            "heos": {
+                                "command": "system/register_for_change_events",
+                                "result": "success",
+                                "message": "enable=on"
+                            }
+                        });
+                        let _ = wh.write_all(format!("{resp}\r\n").as_bytes()).await;
                     } else if trimmed.starts_with("heos://browse/add_to_queue") {
                         st.queued_commands.lock().unwrap().push(trimmed.clone());
                         let under_proc = json!({
@@ -188,19 +199,46 @@ async fn executes_heos_native_drm_handoff_seek_pause_track_ended_and_flac_return
                                 .nth(1)
                                 .and_then(|s| s.split('&').next())
                                 .unwrap_or("0");
-                            *st.track_uri.lock().unwrap() = format!(
-                                "aiosws://soundcloud/track/soundcloud%3Atracks%3A{tid}/?userinfo=synthetic"
-                            );
-                            *st.transport_state.lock().unwrap() = "PLAYING".to_string();
-                            st.rel_time_sec.store(2, Ordering::SeqCst);
                             let ok_msg = json!({
                                 "heos": {
                                     "command": "browse/add_to_queue",
                                     "result": "success",
-                                    "message": format!("pid=-77665544&sid={}&mid=soundcloud:tracks:{tid}&aid=1", st.soundcloud_sid)
+                                    "message": format!("pid=-77665544&sid={}&mid=soundcloud:tracks:{tid}&aid=4", st.soundcloud_sid)
                                 }
                             });
                             let _ = wh.write_all(format!("{ok_msg}\r\n").as_bytes()).await;
+
+                            if st.emit_playback_error.load(Ordering::SeqCst) {
+                                *st.transport_state.lock().unwrap() = "STOPPED".to_string();
+                                let stop_ev = json!({
+                                    "heos": {
+                                        "command": "event/player_state_changed",
+                                        "message": "pid=-77665544&state=stop"
+                                    }
+                                });
+                                let err_ev = json!({
+                                    "heos": {
+                                        "command": "event/player_playback_error",
+                                        "message": "pid=-77665544&error=Unable to stream from SoundCloud. Please try again later."
+                                    }
+                                });
+                                let _ = wh
+                                    .write_all(format!("{stop_ev}\r\n{err_ev}\r\n").as_bytes())
+                                    .await;
+                            } else {
+                                *st.track_uri.lock().unwrap() = format!(
+                                    "aiosws://soundcloud/track/soundcloud%3Atracks%3A{tid}/?userinfo=synthetic"
+                                );
+                                *st.transport_state.lock().unwrap() = "PLAYING".to_string();
+                                st.rel_time_sec.store(2, Ordering::SeqCst);
+                                let play_ev = json!({
+                                    "heos": {
+                                        "command": "event/player_state_changed",
+                                        "message": "pid=-77665544&state=play"
+                                    }
+                                });
+                                let _ = wh.write_all(format!("{play_ev}\r\n").as_bytes()).await;
+                            }
                         }
                     } else if trimmed.starts_with("heos://player/get_volume") {
                         let resp = json!({
@@ -563,7 +601,7 @@ async fn executes_heos_native_drm_handoff_seek_pause_track_ended_and_flac_return
         assert_eq!(cmds.len(), 1);
         assert_eq!(
             cmds[0],
-            "heos://browse/add_to_queue?pid=-77665544&sid=18&mid=soundcloud:tracks:300720690&aid=1"
+            "heos://browse/add_to_queue?pid=-77665544&sid=18&mid=soundcloud:tracks:300720690&aid=4"
         );
     }
 
@@ -745,6 +783,62 @@ async fn executes_heos_native_drm_handoff_seek_pause_track_ended_and_flac_return
         server.coordinator().telemetry_snapshot().phase,
         PlaybackPhase::Idle
     );
+
+    // Case E: Label-restricted track (`browse/add_to_queue` returns success, then HEOS emits
+    // `event/player_playback_error: Unable to stream from SoundCloud`) -> must fail fast and emit
+    // `DrmFallbackRequired` while leaving backend cleanly Idle (never faking Playing at 0:00!).
+    heos_state
+        .soundcloud_available
+        .store(true, Ordering::SeqCst);
+    heos_state.emit_playback_error.store(true, Ordering::SeqCst);
+    let mut blocked_track = drm_track.clone();
+    blocked_track.track_id = "255770587".to_string();
+    ws.send(Message::Text(
+        serde_json::to_string(&ClientWsCommand::LoadDrmTrack {
+            command_seq: 9,
+            locator_id: "loc_playback_err".to_string(),
+            track: blocked_track,
+            account_tier: AccountTier::GoPlus,
+            start_position_ms: 0,
+            preferred_output_id: Some(heos_out.id.clone()),
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .unwrap();
+
+    let mut got_playback_err_fallback = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(400), ws.next()).await
+        {
+            if let Ok(ServerWsEvent::DrmFallbackRequired {
+                track_id,
+                locator_id,
+                reason,
+                command_seq,
+            }) = serde_json::from_str::<ServerWsEvent>(&t)
+            {
+                if locator_id == "loc_playback_err" {
+                    assert_eq!(track_id, "255770587");
+                    assert_eq!(command_seq, Some(9));
+                    assert!(reason.contains("Unable to stream from SoundCloud"));
+                    got_playback_err_fallback = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_playback_err_fallback);
+    assert_eq!(
+        server.coordinator().telemetry_snapshot().phase,
+        PlaybackPhase::Idle
+    );
+    heos_state
+        .emit_playback_error
+        .store(false, Ordering::SeqCst);
 
     // Malicious trackId injection attempt (`123&aid=4\r\n`) must be rejected without touching TCP CLI!
     heos_state

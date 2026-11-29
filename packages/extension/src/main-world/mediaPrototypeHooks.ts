@@ -52,6 +52,7 @@ export function installMediaPrototypeHooks(
 
   const mseRegistry: MseVirtualizerRegistry = installMsePrototypeHooks({
     shouldVirtualizeSourceBuffer: () => activeController.shouldVirtualizeSourceBuffer(),
+    shouldCaptureReplayableChunks: () => activeController.shouldCaptureMseReplayChunks(),
     getBufferedTimeRanges: () => activeController.getBufferedTimeRanges(),
     getDurationSeconds: (fallback) => activeController.getDurationSeconds(fallback),
   });
@@ -114,6 +115,16 @@ export function installMediaPrototypeHooks(
         return Boolean(pausedDesc.get.call(element));
       }
       return true;
+    },
+    releaseMediaSourceForLocalFallback(element: EventTarget): boolean {
+      const fallbackUrl =
+        element instanceof HTMLMediaElement
+          ? element.currentSrc || element.src || undefined
+          : undefined;
+      return mseRegistry.releaseElementForLocalFallback(element, fallbackUrl);
+    },
+    discardMseReplayBuffers(): void {
+      mseRegistry.discardReplayBuffers();
     },
   };
 
