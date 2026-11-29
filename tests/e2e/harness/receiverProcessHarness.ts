@@ -9,7 +9,7 @@ import type { EphemeralReceiverOptions, RunningReceiverDaemon } from './types.js
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, '..', '..', '..');
 
-function resolveReceiverBinaryPath(): string {
+export function resolveReceiverBinaryPath(): string {
   const exeName = process.platform === 'win32' ? 'soundclud-receiver.exe' : 'soundclud-receiver';
   const debugBin = path.join(REPO_ROOT, 'target', 'debug', exeName);
   if (fs.existsSync(debugBin)) {

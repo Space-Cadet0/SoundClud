@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createMockReceiverServer,
+  resolveReceiverBinaryPath,
   stopAllResources,
   SYNTHETIC_OUTPUT_HEOS,
   SYNTHETIC_OUTPUT_TOSLINK,
@@ -27,20 +28,7 @@ describe('Tier 1: Packaging, Deployment & Quality Gate (Features 19 & 20)', () =
   // --------------------------------------------------------------------------
   describe('Feature 19: macOS Rebuild & Deployment', () => {
     it('T1-F19-01: verifies native receiver executable binary presence and self-contained linkages', () => {
-      const debugBin = path.join(
-        REPO_ROOT,
-        'target',
-        'debug',
-        process.platform === 'win32' ? 'soundclud-receiver.exe' : 'soundclud-receiver',
-      );
-      const releaseBin = path.join(
-        REPO_ROOT,
-        'target',
-        'release',
-        process.platform === 'win32' ? 'soundclud-receiver.exe' : 'soundclud-receiver',
-      );
-
-      const binPath = fs.existsSync(debugBin) ? debugBin : releaseBin;
+      const binPath = resolveReceiverBinaryPath();
       expect(fs.existsSync(binPath)).toBe(true);
 
       // On macOS, verify Mach-O link dependencies via otool (Law 3: Zero Homebrew / Python dependencies)

@@ -22,7 +22,7 @@
     "package:macos-dmg": "bash ./scripts/build-macos-dmg.sh",
     "typecheck": "tsc -p tsconfig.json --noEmit && npm --workspaces run typecheck",
     "test": "vitest run",
-    "check:rust": "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all -- --check && PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy --workspace --all-targets -- -D warnings && PATH=\"$HOME/.cargo/bin:$PATH\" cargo test --workspace",
+    "check:rust": "PATH=\"$HOME/.cargo/bin:$PATH\" cargo fmt --all -- --check && PATH=\"$HOME/.cargo/bin:$PATH\" cargo clippy --workspace --all-targets -- -D warnings && PATH=\"$HOME/.cargo/bin:$PATH\" cargo test --workspace && PATH=\"$HOME/.cargo/bin:$PATH\" cargo build --workspace --bins",
     "verify": "npm run check:hygiene && npm run build:extension && npm run typecheck && npm run check:rust && npm test"
   },
   "devDependencies": {
