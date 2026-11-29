@@ -327,13 +327,14 @@ pub async fn discover_heos_endpoints(
         };
 
         if endpoint.cli_port > 0 {
+            let source_timeout = if endpoint.ip.is_loopback() {
+                Duration::from_millis(450)
+            } else {
+                Duration::from_millis(3_500)
+            };
             let (cli_info, sc_sid_res) = tokio::join!(
                 query_heos_cli_player_info(endpoint.ip, endpoint.cli_port),
-                resolve_heos_soundcloud_source_sid(
-                    endpoint.ip,
-                    endpoint.cli_port,
-                    Duration::from_millis(450),
-                ),
+                resolve_heos_soundcloud_source_sid(endpoint.ip, endpoint.cli_port, source_timeout),
             );
             if let Some(info) = cli_info {
                 if let Some(name) = info.name {
