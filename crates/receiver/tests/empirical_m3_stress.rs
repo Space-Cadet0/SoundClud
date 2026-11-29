@@ -210,15 +210,15 @@ async fn test_hls_concurrent_stress_and_fifo_cap() {
     }
 
     // Segments 0..24 (24 segments total) are in cache. Re-fetch all: 0 additional network hits
-    for i in 0..24 {
-        let hits_snap = state.seg_hits[i].load(Ordering::SeqCst);
+    for (i, hit_counter) in state.seg_hits.iter().enumerate().take(24) {
+        let hits_snap = hit_counter.load(Ordering::SeqCst);
         let res = session.fetch_decrypted_segment(i).await.expect("hit check");
         assert_eq!(
             res.as_ref(),
             format!("empirical-segment-payload-{i}").as_bytes()
         );
         assert_eq!(
-            state.seg_hits[i].load(Ordering::SeqCst),
+            hit_counter.load(Ordering::SeqCst),
             hits_snap,
             "segment {i} must be served from cache"
         );
@@ -226,7 +226,7 @@ async fn test_hls_concurrent_stress_and_fifo_cap() {
 
     // 3. FIFO eviction test: Fetch 24 NEW segments (24..48).
     // This will evict the first 24 segments (0..24) one by one in FIFO order.
-    for i in 24..48 {
+    for (i, hit_counter) in state.seg_hits.iter().enumerate().take(48).skip(24) {
         let res = session
             .fetch_decrypted_segment(i)
             .await
@@ -235,7 +235,7 @@ async fn test_hls_concurrent_stress_and_fifo_cap() {
             res.as_ref(),
             format!("empirical-segment-payload-{i}").as_bytes()
         );
-        assert_eq!(state.seg_hits[i].load(Ordering::SeqCst), 1);
+        assert_eq!(hit_counter.load(Ordering::SeqCst), 1);
     }
 
     // 4. Assert that segment 0 was evicted and re-fetching it triggers a network fetch

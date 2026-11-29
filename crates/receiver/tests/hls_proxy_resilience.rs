@@ -458,7 +458,7 @@ async fn test_hls_cache_eviction_cap_and_refetch() {
         .expect("cap test session creation");
 
     // 1. Fetch segments 0 through 23 (24 segments total = exactly MAX_CACHED_SEGMENTS)
-    for i in 0..24 {
+    for (i, hit_counter) in state.seg_hits.iter().enumerate().take(24) {
         let seg = session
             .fetch_decrypted_segment(i)
             .await
@@ -468,14 +468,14 @@ async fn test_hls_cache_eviction_cap_and_refetch() {
             format!("segment-content-index-{i}").as_bytes()
         );
         assert_eq!(
-            state.seg_hits[i].load(Ordering::SeqCst),
+            hit_counter.load(Ordering::SeqCst),
             1,
             "segment {i} hit once"
         );
     }
 
     // 2. Re-fetching all 24 segments must hit RAM cache with zero additional network requests
-    for i in 0..24 {
+    for (i, hit_counter) in state.seg_hits.iter().enumerate().take(24) {
         let seg = session
             .fetch_decrypted_segment(i)
             .await
@@ -485,7 +485,7 @@ async fn test_hls_cache_eviction_cap_and_refetch() {
             format!("segment-content-index-{i}").as_bytes()
         );
         assert_eq!(
-            state.seg_hits[i].load(Ordering::SeqCst),
+            hit_counter.load(Ordering::SeqCst),
             1,
             "segment {i} served from RAM cache"
         );
@@ -500,7 +500,7 @@ async fn test_hls_cache_eviction_cap_and_refetch() {
     assert_eq!(state.seg_hits[24].load(Ordering::SeqCst), 1);
 
     // 4. Segments 1..=24 must still reside in the RAM cache
-    for i in 1..=24 {
+    for (i, hit_counter) in state.seg_hits.iter().enumerate().take(25).skip(1) {
         let seg = session
             .fetch_decrypted_segment(i)
             .await
@@ -510,7 +510,7 @@ async fn test_hls_cache_eviction_cap_and_refetch() {
             format!("segment-content-index-{i}").as_bytes()
         );
         assert_eq!(
-            state.seg_hits[i].load(Ordering::SeqCst),
+            hit_counter.load(Ordering::SeqCst),
             1,
             "segment {i} must remain cached after seg 24 insertion"
         );
