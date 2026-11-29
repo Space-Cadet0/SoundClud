@@ -2014,6 +2014,8 @@ describe('Cross-Language Extension <-> Rust Receiver E2E & Offline Packaging Ver
 
       let receiverRlib = '';
       let tokioRlib = '';
+      const depDirs = new Set<string>([path.join(REPO_ROOT, 'target', 'debug', 'deps')]);
+      const linkedPaths = new Set<string>();
       for (const line of cargoJson.trim().split(/\r?\n/)) {
         if (!line.startsWith('{')) {
           continue;
@@ -2022,13 +2024,21 @@ describe('Cross-Language Extension <-> Rust Receiver E2E & Offline Packaging Ver
           readonly reason?: string;
           readonly target?: { readonly name?: string };
           readonly filenames?: readonly string[];
+          readonly linked_paths?: readonly string[];
         };
         if (msg.reason === 'compiler-artifact' && Array.isArray(msg.filenames)) {
+          for (const filename of msg.filenames) {
+            depDirs.add(path.dirname(filename));
+          }
           const rlib = msg.filenames.find((f) => f.endsWith('.rlib'));
           if (rlib !== undefined && msg.target?.name === 'soundclud_receiver') {
             receiverRlib = rlib;
           } else if (rlib !== undefined && msg.target?.name === 'tokio') {
             tokioRlib = rlib;
+          }
+        } else if (msg.reason === 'build-script-executed' && Array.isArray(msg.linked_paths)) {
+          for (const lp of msg.linked_paths) {
+            linkedPaths.add(lp);
           }
         }
       }
@@ -2082,12 +2092,19 @@ describe('Cross-Language Extension <-> Rust Receiver E2E & Offline Packaging Ver
       ].join('\n');
       await fsp.writeFile(harnessRsPath, harnessSource, 'utf8');
 
+      const rustcSearchArgs: string[] = [
+        ...Array.from(depDirs).flatMap((dir) => ['-L', `dependency=${dir}`]),
+        ...Array.from(linkedPaths).flatMap((lp) => [
+          '-L',
+          /^(?:native|crate|dependency|framework|all)=/.test(lp) ? lp : `native=${lp}`,
+        ]),
+      ];
+
       execFileSync(
         'rustc',
         [
           '--edition=2021',
-          '-L',
-          `dependency=${path.join(REPO_ROOT, 'target', 'debug', 'deps')}`,
+          ...rustcSearchArgs,
           '--extern',
           `soundclud_receiver=${receiverRlib}`,
           '--extern',
